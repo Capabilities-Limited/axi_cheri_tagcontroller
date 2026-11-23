@@ -396,7 +396,7 @@ module axi_tagctrl_config #(
             covered_top_d = wdata_masked | (covered_top_q & ~bit_strb);
           end
           ADDR_TABLE_BASE: begin
-            table_base_d = wdata_masked | (covered_base_q & ~bit_strb);
+            table_base_d = wdata_masked | (table_base_q & ~bit_strb);
           end
         endcase
       end
