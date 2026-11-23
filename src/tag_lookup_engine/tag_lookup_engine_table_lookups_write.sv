@@ -312,7 +312,7 @@ module tag_lookup_engine_table_lookups_write #(
           if (!sb_r[req_idx].leaf_wr_sent) begin
             //if (leaf_wr_synth_zero_line[req_idx]) begin
             if (sb_r[req_idx].leaf_wr_synth_zero_line) begin
-              leaf_wr_temp_req = desc_with_addr(sb_r[req_idx].req, leaf_wr_line_addr + (axi_addr_t'(leaf_wr_current_req_flit) << $clog2(BITS_PER_LEAF_FLIT)));
+              leaf_wr_temp_req = desc_with_addr(sb_r[req_idx].req, leaf_wr_line_addr + (axi_addr_t'(leaf_wr_current_req_flit) << LEAF_FLIT_SHIFT));
             end else begin
               leaf_wr_temp_req = desc_with_addr(sb_r[req_idx].req, sb_r[req_idx].req.a_x_addr);
             end
@@ -333,7 +333,7 @@ module tag_lookup_engine_table_lookups_write #(
           // data
           leaf_wr_current_data_flit = sb_r[req_idx].leaf_wr_data_flit_cnt;
           if (!sb_r[req_idx].leaf_wr_data_sent) begin
-            leaf_wr_target_flit = sb_r[req_idx].req.a_x_addr[$clog2(BITS_PER_LEAF_FLIT) +: FLIT_CNT_W];
+            leaf_wr_target_flit = sb_r[req_idx].req.a_x_addr[LEAF_FLIT_SHIFT +: FLIT_CNT_W];
 
             leaf_data_o.data = sb_r[req_idx].data.data;
             leaf_data_o.bit_en = sb_r[req_idx].data.bit_en;
