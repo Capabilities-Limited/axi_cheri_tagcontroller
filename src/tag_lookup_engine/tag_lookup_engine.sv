@@ -98,18 +98,18 @@ module tag_lookup_engine #(
   typedef logic [(AxiDataWidth/8)-1:0] axi_strb_t;
   typedef logic [0:0] axi_user_t;
 
-  `AXI_TYPEDEF_AW_CHAN_T(slv_aw_chan_t, axi_addr_t, axi_slv_id_t, axi_user_t)
-  `AXI_TYPEDEF_W_CHAN_T(w_chan_t, axi_data_t, axi_strb_t, axi_user_t)
-  `AXI_TYPEDEF_B_CHAN_T(slv_b_chan_t, axi_slv_id_t, axi_user_t)
-  `AXI_TYPEDEF_AR_CHAN_T(slv_ar_chan_t, axi_addr_t, axi_slv_id_t, axi_user_t)
-  `AXI_TYPEDEF_R_CHAN_T(slv_r_chan_t, axi_data_t, axi_slv_id_t, axi_user_t)
-  `AXI_TYPEDEF_REQ_T(slv_req_t, slv_aw_chan_t, w_chan_t, slv_ar_chan_t)
-  `AXI_TYPEDEF_RESP_T(slv_resp_t, slv_b_chan_t, slv_r_chan_t)
+  `AXI_TYPEDEF_AW_CHAN_T(tle_slv_aw_chan_t, axi_addr_t, axi_slv_id_t, axi_user_t)
+  `AXI_TYPEDEF_W_CHAN_T(tle_w_chan_t, axi_data_t, axi_strb_t, axi_user_t)
+  `AXI_TYPEDEF_B_CHAN_T(tle_slv_b_chan_t, axi_slv_id_t, axi_user_t)
+  `AXI_TYPEDEF_AR_CHAN_T(tle_slv_ar_chan_t, axi_addr_t, axi_slv_id_t, axi_user_t)
+  `AXI_TYPEDEF_R_CHAN_T(tle_slv_r_chan_t, axi_data_t, axi_slv_id_t, axi_user_t)
+  `AXI_TYPEDEF_REQ_T(tle_slv_req_t, tle_slv_aw_chan_t, tle_w_chan_t, tle_slv_ar_chan_t)
+  `AXI_TYPEDEF_RESP_T(tle_slv_resp_t, tle_slv_b_chan_t, tle_slv_r_chan_t)
 
-  `AXI_TYPEDEF_AW_CHAN_T(mst_aw_chan_t, axi_addr_t, axi_mst_id_t, axi_user_t)
-  `AXI_TYPEDEF_B_CHAN_T(mst_b_chan_t, axi_mst_id_t, axi_user_t)
-  `AXI_TYPEDEF_AR_CHAN_T(mst_ar_chan_t, axi_addr_t, axi_mst_id_t, axi_user_t)
-  `AXI_TYPEDEF_R_CHAN_T(mst_r_chan_t, axi_data_t, axi_mst_id_t, axi_user_t)
+  `AXI_TYPEDEF_AW_CHAN_T(tle_mst_aw_chan_t, axi_addr_t, axi_mst_id_t, axi_user_t)
+  `AXI_TYPEDEF_B_CHAN_T(tle_mst_b_chan_t, axi_mst_id_t, axi_user_t)
+  `AXI_TYPEDEF_AR_CHAN_T(tle_mst_ar_chan_t, axi_addr_t, axi_mst_id_t, axi_user_t)
+  `AXI_TYPEDEF_R_CHAN_T(tle_mst_r_chan_t, axi_data_t, axi_mst_id_t, axi_user_t)
 
   `AXI_TAGCTRL_TYPEDEF_READ_RESP_T(root_read_resp_t, axi_slv_id_t, logic [ROOT_FLIT_BITS-1:0])
   `AXI_TAGCTRL_TYPEDEF_DATA_REQ_T(root_data_req_t, logic [ROOT_FLIT_BITS-1:0])
@@ -150,8 +150,8 @@ module tag_lookup_engine #(
   root_read_resp_t root_read_resp[2];
   leaf_read_resp_t leaf_read_resp[2];
 
-  slv_req_t root_mem_req, leaf_mem_req;
-  slv_resp_t root_mem_resp, leaf_mem_resp;
+  tle_slv_req_t root_mem_req, leaf_mem_req;
+  tle_slv_resp_t root_mem_resp, leaf_mem_resp;
 
   //////////////////////////////////////////////////////////////////////////////
   // generate per table-level accesses
@@ -253,8 +253,8 @@ module tag_lookup_engine #(
     .AxiAddrWidth(AxiAddrWidth),
     .AxiDataWidth(AxiDataWidth),
     .AxiUserWidth(AxiUserWidth),
-    .mem_req_t(slv_req_t),
-    .mem_resp_t(slv_resp_t),
+    .mem_req_t(tle_slv_req_t),
+    .mem_resp_t(tle_slv_resp_t),
     .axi_addr_t(axi_addr_t),
     .HPDcacheUserCfg(root_hpdcache_cfg)
   ) i_root_tag_cache_wrapper (
@@ -335,8 +335,8 @@ module tag_lookup_engine #(
     .AxiAddrWidth(AxiAddrWidth),
     .AxiDataWidth(AxiDataWidth),
     .AxiUserWidth(AxiUserWidth),
-    .mem_req_t(slv_req_t),
-    .mem_resp_t(slv_resp_t),
+    .mem_req_t(tle_slv_req_t),
+    .mem_resp_t(tle_slv_resp_t),
     .axi_addr_t(axi_addr_t),
     .HPDcacheUserCfg(leaf_hpdcache_cfg)
   ) i_leaf_tag_cache_wrapper (
@@ -380,8 +380,8 @@ module tag_lookup_engine #(
   // converge tag store memory traffic
   //////////////////////////////////////////////////////////////////////////////
 
-  function automatic slv_req_t table_offset_req(axi_addr_t table_base_addr, slv_req_t req);
-    slv_req_t ret = req;
+  function automatic tle_slv_req_t table_offset_req(axi_addr_t table_base_addr, tle_slv_req_t req);
+    tle_slv_req_t ret = req;
     ret.aw.addr = req.aw.addr + table_base_addr;
     ret.ar.addr = req.ar.addr + table_base_addr;
     return ret;
@@ -389,17 +389,17 @@ module tag_lookup_engine #(
 
   axi_mux #(
     .SlvAxiIDWidth(AxiMstIdWidth-1),
-    .slv_aw_chan_t(slv_aw_chan_t),
-    .mst_aw_chan_t(mst_aw_chan_t),
-    .w_chan_t     (w_chan_t),
-    .slv_b_chan_t (slv_b_chan_t),
-    .mst_b_chan_t (mst_b_chan_t),
-    .slv_ar_chan_t(slv_ar_chan_t),
-    .mst_ar_chan_t(mst_ar_chan_t),
-    .slv_r_chan_t (slv_r_chan_t),
-    .mst_r_chan_t (mst_r_chan_t),
-    .slv_req_t    (slv_req_t),
-    .slv_resp_t   (slv_resp_t),
+    .slv_aw_chan_t(tle_slv_aw_chan_t),
+    .mst_aw_chan_t(tle_mst_aw_chan_t),
+    .w_chan_t     (tle_w_chan_t),
+    .slv_b_chan_t (tle_slv_b_chan_t),
+    .mst_b_chan_t (tle_mst_b_chan_t),
+    .slv_ar_chan_t(tle_slv_ar_chan_t),
+    .mst_ar_chan_t(tle_mst_ar_chan_t),
+    .slv_r_chan_t (tle_slv_r_chan_t),
+    .mst_r_chan_t (tle_mst_r_chan_t),
+    .slv_req_t    (tle_slv_req_t),
+    .slv_resp_t   (tle_slv_resp_t),
     .mst_req_t    (mem_req_t),
     .mst_resp_t   (mem_resp_t),
     .NoSlvPorts   (32'd2),
