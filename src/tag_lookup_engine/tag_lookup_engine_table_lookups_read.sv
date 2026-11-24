@@ -164,7 +164,8 @@ module tag_lookup_engine_table_lookups_read #(
       root_has_leaf = sb_r[idx].root_received &&
                       sb_r[idx].root_resp.has_leaf;
       retry_needed = sb_r[idx].allocated && root_has_leaf && sb_r[idx].leaf_received &&
-                     !sb_r[idx].leaf_resp.hit && !sb_r[idx].leaf_retry_sent;
+                     !sb_r[idx].leaf_resp.hit && leaf_ok(sb_r[idx].leaf_resp) &&
+                     !sb_r[idx].leaf_retry_sent;
       if (retry_needed) begin
         leaf_req_valid_o = 1'b1;
         leaf_req_o = lookup_req(idx, sb_r[idx].addr);
@@ -206,7 +207,7 @@ module tag_lookup_engine_table_lookups_read #(
           ROOT_DATA_IDX_W'(sb_r[r_idx].addr >> ROOT_IDX_SHIFT);
       sb_d[r_idx].root_received = 1'b1;
       sb_d[r_idx].root_resp = '{
-          has_leaf: root_resp_i.data[(ROOT_DATA_W > 1) ? bit_idx : '0],
+          has_leaf: root_ok(root_resp_i) && root_resp_i.data[(ROOT_DATA_W > 1) ? bit_idx : '0],
           resp: root_resp_i.resp,
           last: root_resp_i.last,
           aborted: root_resp_i.aborted,
@@ -235,6 +236,7 @@ module tag_lookup_engine_table_lookups_read #(
         root_has_leaf = sb_r[retire_ptr_q].root_resp.has_leaf;
         if ((!root_has_leaf && !sb_r[retire_ptr_q].leaf_sent) || sb_r[retire_ptr_q].leaf_received) begin
           retry_needed = root_has_leaf && !sb_r[retire_ptr_q].leaf_resp.hit &&
+                         leaf_ok(sb_r[retire_ptr_q].leaf_resp) &&
                          !sb_r[retire_ptr_q].leaf_retry_sent;
 
           if (!retry_needed) begin
@@ -267,6 +269,18 @@ module tag_lookup_engine_table_lookups_read #(
       end
     end
   end
+
+  // A root or leaf response with an error (e.g. an uncorrectable ECC error in the tag caches) is
+  // final: a root response with an error has no valid "has leaf" information, so no leaf lookup
+  // is done and the error is returned, and a leaf response with an error is not retried (a retry
+  // could hide the error, e.g. if the line holding the tags was dropped).
+  function automatic logic root_ok(root_read_resp_t r);
+    return r.resp == axi_pkg::RESP_OKAY;
+  endfunction
+
+  function automatic logic leaf_ok(leaf_read_resp_t r);
+    return r.resp == axi_pkg::RESP_OKAY;
+  endfunction
 
   // pragma translate_off
   initial begin : proc_assert_params
