@@ -8,7 +8,7 @@ package:
     - "Bruno Sá <bruno.vilaca.sa@gmail.com>" # current maintainer
 
 dependencies:
-  hpdcache: { git: "https://github.com/Capabilities-Limited/cv-hpdcache.git", rev: "cva6-zcheri-support" }
+  hpdcache: { git: "https://github.com/Capabilities-Limited/cv-hpdcache.git", rev: "rvy-ecc" }
   axi: { git: "https://github.com/pulp-platform/axi.git", rev: "697f13ff67153a5243e347f2d1992a125018b6c2" }
   axi_capltd: { git: "https://github.com/Capabilities-Limited/pulp_axi.git", rev: "54ab654b8ee1932f6e01c9814990b06d48497447" }
   common_cells: { git: "https://github.com/pulp-platform/common_cells.git", version: "1.40.0" }
