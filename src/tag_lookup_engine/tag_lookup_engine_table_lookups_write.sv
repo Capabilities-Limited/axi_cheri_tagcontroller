@@ -333,7 +333,7 @@ module tag_lookup_engine_table_lookups_write #(
           // data
           leaf_wr_current_data_flit = sb_r[req_idx].leaf_wr_data_flit_cnt;
           if (!sb_r[req_idx].leaf_wr_data_sent) begin
-            leaf_wr_target_flit = sb_r[req_idx].req.a_x_addr[LEAF_FLIT_SHIFT +: FLIT_CNT_W];
+            leaf_wr_target_flit = (LEAF_FLITS > 1) ? sb_r[req_idx].req.a_x_addr[LEAF_FLIT_SHIFT +: FLIT_CNT_W] : '0;
 
             leaf_data_o.data = sb_r[req_idx].data.data;
             leaf_data_o.bit_en = sb_r[req_idx].data.bit_en;
