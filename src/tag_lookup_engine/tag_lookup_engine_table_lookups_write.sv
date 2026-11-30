@@ -206,12 +206,24 @@ module tag_lookup_engine_table_lookups_write #(
 
     // root reads //
     ////////////////
-    // send needed root read requests
+    // send needed root read requests, oldest first. An entry waits while an older entry under
+    // the same root bit has not settled it: not read it yet, or read 0 for a non-zero write and
+    // not had its root write acknowledged. Reading earlier could return a stale 0, and the zero
+    // line synthesized on it would erase the older entry's tags. Entries under other root bits
+    // go ahead.
     root_rd_req_valid_o = 1'b0;
     root_rd_req_o = '0;
     for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
       automatic logic [SB_IDX_W-1:0] idx = retire_ptr_q + i;
-      if (sb_r[idx].allocated && !sb_r[idx].root_rd_sent) begin
+      automatic logic root_unsettled = 1'b0;
+      for (int unsigned j = 0; j < i; j++) begin
+        automatic logic [SB_IDX_W-1:0] older = retire_ptr_q + j;
+        if (sb_r[older].allocated && sb_r[older].root_idx == sb_r[idx].root_idx
+            && !(sb_r[older].root_rd_received && (sb_r[older].root_is_one
+                 || !sb_r[older].write_is_nonzero || sb_r[older].root_wr_received)))
+          root_unsettled = 1'b1;
+      end
+      if (sb_r[idx].allocated && !sb_r[idx].root_rd_sent && !root_unsettled) begin
         root_rd_req_valid_o = 1'b1;
         root_rd_req_o = simple_read_desc(idx, sb_r[idx].root_idx);
         if (root_rd_req_ready_i) sb_d[idx].root_rd_sent = 1'b1;
@@ -356,7 +368,10 @@ module tag_lookup_engine_table_lookups_write #(
             end
           end
         end
-        break; // Stop loop evaluating newer entries to preserve in-order streaming
+        // Stop at the oldest entry with leaf writes until it retires, so leaf writes land in
+        // entry order. The root read wait above relies on it: an entry released by an older
+        // entry's root write must not write its flit before the older entry's zero line.
+        break;
       end
     end
     // collect leaf write responses
@@ -418,6 +433,27 @@ module tag_lookup_engine_table_lookups_write #(
     assert_leaf_flit_pow2 :
     assert (2 ** LEAF_FLIT_SHIFT == BITS_PER_LEAF_FLIT)
     else $fatal(1, "Parameter `BITS_PER_LEAF_FLIT` has to be a power of two!");
+  end
+
+  // A leaf write must not go out while an older entry under the same root bit still has leaf
+  // writes to do or to have acknowledged: it would land before (or be erased by) the older
+  // entry's flit or zero line. The leaf write loop's break enforces this today.
+  always_ff @(posedge clk_i) begin : proc_assert_leaf_wr_order
+    if (rst_ni && leaf_req_valid_o && leaf_req_ready_i) begin
+      automatic logic [SB_IDX_W-1:0] idx = leaf_req_o.a_x_id[SB_IDX_W-1:0];
+      automatic logic [SB_IDX_W-1:0] age = idx - retire_ptr_q;
+      for (int unsigned j = 0; j < MAX_IN_FLIGHT; j++) begin
+        automatic logic [SB_IDX_W-1:0] older = retire_ptr_q + j;
+        if (j < age) begin
+          assert_leaf_wr_order :
+          assert (!(sb_q[older].allocated && sb_q[older].root_idx == sb_q[idx].root_idx
+                    && (sb_q[older].write_is_nonzero || sb_q[older].root_is_one)
+                    && !sb_q[older].leaf_wr_received))
+          else $error("Leaf write of entry %0d overtakes older entry %0d under the same root bit",
+                      idx, older);
+        end
+      end
+    end
   end
   // pragma translate_on
 
