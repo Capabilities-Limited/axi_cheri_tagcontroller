@@ -76,11 +76,6 @@ module tag_lookup_engine_table_lookups #(
   output axi_tagctrl_pkg::tag_lookup_engine_table_lookups_events_t events_o
 );
 
-  // helpers //
-  function automatic axi_addr_t cap_addr_to_root_idx(axi_addr_t cap_addr);
-    return cap_addr >> $clog2(GROUPING_FACTOR);
-  endfunction
-
   assign root_write_req_flush_o[1] = 1'b0; // all flushes use ifc[0]
 
   // Tie off unused leaf read port 1
@@ -217,7 +212,6 @@ module tag_lookup_engine_table_lookups #(
     .clk_i(clk_i),
     .rst_ni(rst_ni),
     // incoming interface
-    .root_idx_i(cap_addr_to_root_idx(write_req_i.a_x_addr)),
     .req_valid_i(write_req_valid_i),
     .req_ready_o(write_req_ready_o),
     .req_i(write_req_i),
