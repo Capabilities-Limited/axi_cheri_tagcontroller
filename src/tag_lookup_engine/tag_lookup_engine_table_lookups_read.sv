@@ -4,12 +4,12 @@ module tag_lookup_engine_table_lookups_read #(
   parameter type root_read_resp_t = logic,
   parameter type axi_addr_t = logic,
   parameter int unsigned GROUPING_FACTOR = 256,
+  parameter int unsigned BITS_PER_LEAF_FLIT = 4,
   parameter int unsigned MAX_IN_FLIGHT = 4
 ) (
   input  logic            clk_i,
   input  logic            rst_ni,
   // incoming interface
-  input  axi_addr_t       root_idx_i,
   input  logic            req_valid_i,
   output logic            req_ready_o,
   input  tag_req_t        req_i,
@@ -36,6 +36,7 @@ module tag_lookup_engine_table_lookups_read #(
 );
 
   localparam int unsigned SB_IDX_W = $clog2(MAX_IN_FLIGHT);
+  localparam int unsigned LEAF_FLIT_SHIFT = $clog2(BITS_PER_LEAF_FLIT);
   localparam int unsigned ROOT_DATA_IDX_W = $clog2($bits(root_resp_i.data));
 
   function automatic tag_req_t desc_with_addr(tag_req_t desc, axi_addr_t addr);
@@ -63,16 +64,19 @@ module tag_lookup_engine_table_lookups_read #(
   sb_entry_t [MAX_IN_FLIGHT-1:0] sb_q, sb_d;
   logic [SB_IDX_W-1:0] alloc_ptr_q, alloc_ptr_d;
   logic [SB_IDX_W-1:0] retire_ptr_q, retire_ptr_d;
+  axi_pkg::len_t alloc_cnt_q, alloc_cnt_d; // entries allocated to current request
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       sb_q <= '0;
       alloc_ptr_q <= '0;
       retire_ptr_q <= '0;
+      alloc_cnt_q <= '0;
     end else begin
       sb_q <= sb_d;
       alloc_ptr_q <= alloc_ptr_d;
       retire_ptr_q <= retire_ptr_d;
+      alloc_cnt_q <= alloc_cnt_d;
     end
   end
 
@@ -81,6 +85,9 @@ module tag_lookup_engine_table_lookups_read #(
 
     // local helper variables
     automatic sb_entry_t sb_alloc;
+    automatic axi_addr_t entry_addr;
+    automatic logic slot_free;
+    automatic logic last_entry;
     automatic sb_entry_t [MAX_IN_FLIGHT-1:0] sb_r = sb_q;
     automatic logic root_has_leaf;
     automatic logic retry_needed;
@@ -88,25 +95,33 @@ module tag_lookup_engine_table_lookups_read #(
     // Default register assignments
     alloc_ptr_d = alloc_ptr_q;
     retire_ptr_d = retire_ptr_q;
+    alloc_cnt_d = alloc_cnt_q;
 
     // Score board entry allocation //
-    // allow consumption of incoming request if score board entry pointed at by
-    // the allocation pointer isn't already allocated
-    req_ready_o = !sb_q[alloc_ptr_q].allocated;
+    // first entry looks up requested address, following ones start of each next flit
+    last_entry = alloc_cnt_q == req_i.extra_flits;
+    entry_addr = req_i.a_x_addr;
+    if (alloc_cnt_q != 0) begin
+      entry_addr = ((req_i.a_x_addr >> LEAF_FLIT_SHIFT) + axi_addr_t'(alloc_cnt_q))
+                   << LEAF_FLIT_SHIFT;
+    end
+    slot_free = !sb_q[alloc_ptr_q].allocated;
+    req_ready_o = slot_free && last_entry;
     events_o.alloc = 1'b0;
-    // if a request is presente and consumed, allocate it to the score board
-    if (req_valid_i && req_ready_o) begin
+    if (req_valid_i && slot_free) begin
       sb_alloc = '0;
       sb_alloc.allocated = 1'b1;
       sb_alloc.root_sent = 1'b0;
       sb_alloc.leaf_sent = 1'b0;
       sb_alloc.root_received = 1'b0;
       sb_alloc.leaf_received = 1'b0;
-      sb_alloc.root_idx = root_idx_i;
-      sb_alloc.req_payload = req_i;
+      sb_alloc.root_idx = entry_addr >> $clog2(GROUPING_FACTOR);
+      sb_alloc.req_payload = desc_with_addr(req_i, entry_addr);
+      sb_alloc.req_payload.extra_flits = '0;
       sb_alloc.og_id = req_i.a_x_id;
       sb_alloc.leaf_retry_sent = 1'b0;
       alloc_ptr_d = alloc_ptr_q + 1;
+      alloc_cnt_d = last_entry ? '0 : alloc_cnt_q + 1;
       sb_r[alloc_ptr_q] = sb_alloc;
       events_o.alloc = 1'b1;
     end
@@ -251,6 +266,9 @@ module tag_lookup_engine_table_lookups_read #(
     assert_sb_idx_fits_id :
     assert (SB_IDX_W <= $bits(req_i.a_x_id))
     else $fatal(1, "Scoreboard index does not fit in the tag request ID field!");
+    assert_leaf_flit_pow2 :
+    assert (2 ** LEAF_FLIT_SHIFT == BITS_PER_LEAF_FLIT)
+    else $fatal(1, "Parameter `BITS_PER_LEAF_FLIT` has to be a power of two!");
   end
   // pragma translate_on
 
