@@ -138,6 +138,7 @@ module axi_tagctrl_top #(
     axi_pkg::burst_t a_x_burst;  // AXI burst type
     axi_pkg::resp_t x_resp;  // AXI response signal, for error propagation
     logic x_last;  // Last descriptor of a burst
+    axi_pkg::len_t extra_flits;  // Tag flits spanned by req (minus 1)
     logic tagged_req;  // Request should interact with tags
     logic illegal_req;  // Request tries to directly access tags
   } desc_t;
