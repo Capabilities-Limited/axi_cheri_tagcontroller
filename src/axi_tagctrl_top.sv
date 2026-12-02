@@ -399,6 +399,7 @@ module axi_tagctrl_top #(
   axi_tagctrl_ax #(
       .Cfg        (Cfg),
       .TagFlitBits(leaf_flit_bits),
+      .AllowFlitCrossing(1'b1),
       .desc_t     (desc_t),
       .ax_chan_t  (slv_aw_chan_t),
       .axi_addr_t (axi_addr_t)
