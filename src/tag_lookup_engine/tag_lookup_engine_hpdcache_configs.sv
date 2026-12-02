@@ -7,7 +7,7 @@ package lookup_engine_hpdcache_cfg_pkg;
     int unsigned memBits,
     bit eccEn = 1'b0
     );
-    hpdcache_pkg::hpdcache_user_cfg_t userCfg;
+    hpdcache_pkg::hpdcache_user_cfg_t userCfg = '0;
     localparam int unsigned wordWidth = 1;
     int unsigned accessWords = memBits / wordWidth;
     int unsigned clWords = (accessWords > 256) ? accessWords : 256;
@@ -24,7 +24,6 @@ package lookup_engine_hpdcache_cfg_pkg;
     userCfg.victimSel = hpdcache_pkg::HPDCACHE_VICTIM_PLRU;
     userCfg.dataWaysPerRamWord = 1;
     userCfg.dataSetsPerRam = userCfg.sets;
-    userCfg.dataRamByteEnable = 1'b1; // XXX TODO check the 1'b0 option
     userCfg.accessWords = accessWords;
     userCfg.mshrSets = 1;
     userCfg.mshrWays = 4;
