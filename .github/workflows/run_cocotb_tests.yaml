@@ -1,0 +1,23 @@
+name: "CHERI tag controller cocotb tests"
+
+# Run the cocotb tests of axi_cheri_tagcontroller_tests against the pushed commit. The workflow and
+# the tests both come from main of the tests repository.
+# Pull requests from branches of this repository are covered by the push of the branch.
+on:
+  push:
+    branches: ["**"]
+
+# A newer push to a branch cancels the run of the older push. On main, every commit keeps its run.
+concurrency:
+  group: cocotb-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  cocotb:
+    name: cocotb tests
+    uses: Capabilities-Limited/axi_cheri_tagcontroller_tests/.github/workflows/ci.yml@main
+    with:
+      dut_rev: ${{ github.sha }}
