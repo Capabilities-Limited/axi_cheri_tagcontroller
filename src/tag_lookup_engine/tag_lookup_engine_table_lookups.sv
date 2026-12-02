@@ -169,12 +169,12 @@ module tag_lookup_engine_table_lookups #(
     .root_read_resp_t(root_read_resp_t),
     .axi_addr_t(axi_addr_t),
     .GROUPING_FACTOR(GROUPING_FACTOR),
+    .BITS_PER_LEAF_FLIT(BITS_PER_LEAF_FLIT),
     .MAX_IN_FLIGHT(READ_MAX_IN_FLIGHT)
   ) i_tag_lookup_engine_table_lookups_read (
     .clk_i,
     .rst_ni,
     // incoming interface
-    .root_idx_i(cap_addr_to_root_idx(read_req_i.a_x_addr)),
     .req_valid_i(read_req_valid_i),
     .req_ready_o(read_req_ready_o),
     .req_i(read_req_i),
