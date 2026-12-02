@@ -14,7 +14,6 @@ module tag_lookup_engine_table_lookups_write #(
   input  logic            clk_i,
   input  logic            rst_ni,
   // incoming interface
-  input  axi_addr_t       root_idx_i,
   input  logic            req_valid_i,
   output logic            req_ready_o,
   input  tag_req_t        req_i,
@@ -56,6 +55,7 @@ module tag_lookup_engine_table_lookups_write #(
 );
 
   localparam int unsigned SB_IDX_W = $clog2(MAX_IN_FLIGHT);
+  localparam int unsigned LEAF_FLIT_SHIFT = $clog2(BITS_PER_LEAF_FLIT);
   localparam int unsigned ROOT_DATA_W = $bits(root_data_o.data);
   localparam int unsigned ROOT_BIT_IDX_W = (ROOT_DATA_W > 1) ? $clog2(ROOT_DATA_W) : 1;
   localparam int unsigned LEAF_FLITS = (GROUPING_FACTOR + BITS_PER_LEAF_FLIT - 1) / BITS_PER_LEAF_FLIT;
@@ -83,6 +83,7 @@ module tag_lookup_engine_table_lookups_write #(
   // Scoreboard tracking structure
   typedef struct packed {
     logic allocated;
+    logic last_of_req;
     logic write_is_nonzero;
     logic root_is_one;
     logic root_rd_sent;
@@ -106,20 +107,28 @@ module tag_lookup_engine_table_lookups_write #(
   sb_entry_t [MAX_IN_FLIGHT-1:0] sb_d, sb_q;
   logic [SB_IDX_W-1:0] alloc_ptr_d, alloc_ptr_q;
   logic [SB_IDX_W-1:0] retire_ptr_d, retire_ptr_q;
+  axi_pkg::len_t alloc_cnt_d, alloc_cnt_q; // entries allocated to current request
+  axi_pkg::resp_t err_resp_d, err_resp_q; // track error responses
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       sb_q <= '0;
       alloc_ptr_q <= '0;
       retire_ptr_q <= '0;
+      alloc_cnt_q <= '0;
+      err_resp_q <= axi_pkg::RESP_OKAY;
     end else begin
       sb_q <= sb_d;
       alloc_ptr_q <= alloc_ptr_d;
       retire_ptr_q <= retire_ptr_d;
+      alloc_cnt_q <= alloc_cnt_d;
+      err_resp_q <= err_resp_d;
     end
   end
 
   logic accept_req;
+  logic last_entry;
+  axi_addr_t entry_addr;
   logic root_wr_rd_ready, root_wr_needed;
   logic leaf_wr_rd_ready, leaf_wr_needed;
   axi_addr_t leaf_wr_line_addr;
@@ -145,13 +154,23 @@ module tag_lookup_engine_table_lookups_write #(
     // default assignements
     alloc_ptr_d = alloc_ptr_q;
     retire_ptr_d = retire_ptr_q;
+    alloc_cnt_d = alloc_cnt_q;
+    err_resp_d = err_resp_q;
 
-    // accept incoming request and allocate score-board entry
+    // first entry looks up requested address, following ones start of each next flit
+    last_entry = alloc_cnt_q == req_i.extra_flits;
+    entry_addr = req_i.a_x_addr;
+    if (alloc_cnt_q != 0) begin
+      entry_addr = ((req_i.a_x_addr >> LEAF_FLIT_SHIFT) + axi_addr_t'(alloc_cnt_q))
+                   << LEAF_FLIT_SHIFT;
+    end
+
     accept_req = !sb_q[alloc_ptr_q].allocated && req_valid_i && data_valid_i;
-    req_ready_o = accept_req;
+    req_ready_o = accept_req && last_entry;
     data_ready_o = accept_req;
     if (accept_req) begin
       sb_alloc.allocated = 1'b1;
+      sb_alloc.last_of_req = last_entry;
       sb_alloc.write_is_nonzero = |(data_i.bit_en & data_i.data);
       sb_alloc.root_is_one = 1'b0;
       sb_alloc.root_rd_sent = 1'b0;
@@ -166,10 +185,12 @@ module tag_lookup_engine_table_lookups_write #(
       sb_alloc.leaf_wr_data_flit_cnt = '0;
       sb_alloc.leaf_wr_resp_cnt = '0;
       sb_alloc.leaf_wr_received = 1'b0;
-      sb_alloc.root_idx = root_idx_i;
-      sb_alloc.req = req_i;
+      sb_alloc.root_idx = entry_addr >> $clog2(GROUPING_FACTOR);
+      sb_alloc.req = desc_with_addr(req_i, entry_addr);
+      sb_alloc.req.extra_flits = '0;
       sb_alloc.data = data_i;
       alloc_ptr_d = alloc_ptr_q + 1;
+      alloc_cnt_d = last_entry ? '0 : alloc_cnt_q + 1;
       sb_r[alloc_ptr_q] = sb_alloc;
     end
     sb_d = sb_r;
@@ -366,14 +387,17 @@ module tag_lookup_engine_table_lookups_write #(
     events_o.retire_root_zero = 1'b0;
     if (curr_sb.allocated) begin
       if (root_rd_done && root_wr_done && leaf_wr_done) begin
-        resp_valid_o = 1'b1;
+        resp_valid_o = curr_sb.last_of_req; // only last response triggers overall response
         resp_o = curr_sb.leaf_wr_resp;
         resp_o.id = curr_sb.req.a_x_id;
+        if (err_resp_q != axi_pkg::RESP_OKAY) resp_o.resp = err_resp_q;
 
-        if (resp_ready_i) begin
+        if (resp_ready_i || !curr_sb.last_of_req) begin
           sb_d[retire_ptr_q].allocated = 1'b0;
           retire_ptr_d = retire_ptr_q + 1;
           events_o.retire_root_zero = !curr_sb.root_is_one;
+          if (curr_sb.last_of_req) err_resp_d = axi_pkg::RESP_OKAY;
+          else err_resp_d = resp_o.resp;
         end
       end else begin
         events_o.retire_wait = 1'b1;
@@ -391,6 +415,9 @@ module tag_lookup_engine_table_lookups_write #(
     assert_sb_idx_fits_id :
     assert (SB_IDX_W <= $bits(req_i.a_x_id))
     else $fatal(1, "Scoreboard index does not fit in the tag request ID field!");
+    assert_leaf_flit_pow2 :
+    assert (2 ** LEAF_FLIT_SHIFT == BITS_PER_LEAF_FLIT)
+    else $fatal(1, "Parameter `BITS_PER_LEAF_FLIT` has to be a power of two!");
   end
   // pragma translate_on
 
