@@ -68,8 +68,8 @@ pollution of the leaf cache even if the line is known to contain no tags
 
 In addition, please note the following limitation:
 
-* Accesses to the backing tag store are not currently restricted in any way
-(this is of course not suitable for proper CHERI guarantees)
+* Accesses to the backing tag store through the {tag_sub} are blocked while tags
+are tracked.
 
 == High-Level Overview
 The tag controller acts as the boundary between a tagged and untagged AXI
