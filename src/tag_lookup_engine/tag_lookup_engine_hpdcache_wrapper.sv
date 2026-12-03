@@ -302,6 +302,10 @@ module hpdcache_wrapper #(
   // internal hpdcache instance
   //////////////////////////////////////////////////////////////////////////////
 
+  logic dir_unc_err, dir_cor_err, dat_unc_err, dat_cor_err;
+  assign events_o.ecc_cor_err = dir_cor_err | dat_cor_err;
+  assign events_o.ecc_unc_err = dir_unc_err | dat_unc_err;
+
   hpdcache #(
       .HPDcacheCfg          (HPDcacheCfg),
       .wbuf_timecnt_t       (wbuf_timecnt_t),
@@ -362,6 +366,10 @@ module hpdcache_wrapper #(
 
       .evt_cache_write_miss_o(events_o.cache_write_miss),
       .evt_cache_read_miss_o (events_o.cache_read_miss),
+      .evt_cache_dir_unc_err_o(dir_unc_err),
+      .evt_cache_dir_cor_err_o(dir_cor_err),
+      .evt_cache_dat_unc_err_o(dat_unc_err),
+      .evt_cache_dat_cor_err_o(dat_cor_err),
       .evt_uncached_req_o    (events_o.uncached_req),
       .evt_cmo_req_o         (events_o.cmo_req),
       .evt_write_req_o       (events_o.write_req),
