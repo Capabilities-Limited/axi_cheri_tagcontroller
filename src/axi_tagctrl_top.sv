@@ -93,7 +93,11 @@ module axi_tagctrl_top #(
     /// AXI4+ATOP master port request, memory side
     output mst_req_t untagged_mgr_req_o,
     /// AXI4+ATOP master port response, memory side
-    input mst_resp_t untagged_mgr_resp_i
+    input mst_resp_t untagged_mgr_resp_i,
+    /// One-cycle pulse: an ECC error was corrected in the root or leaf tag cache
+    output logic ecc_cor_err_o,
+    /// One-cycle pulse: an uncorrectable ECC error was detected in the root or leaf tag cache
+    output logic ecc_unc_err_o
 );
   `include "axi/typedef.svh"
   `include "axi_tagctrl/typedef.svh"
@@ -323,6 +327,11 @@ module axi_tagctrl_top #(
     // performance events
     .events_o(events.lookup_engine_events)
   );
+
+  assign ecc_cor_err_o = events.lookup_engine_events.root_cache_events.ecc_cor_err |
+                         events.lookup_engine_events.leaf_cache_events.ecc_cor_err;
+  assign ecc_unc_err_o = events.lookup_engine_events.root_cache_events.ecc_unc_err |
+                         events.lookup_engine_events.leaf_cache_events.ecc_unc_err;
 
   //--------------------------------//
   // Tag controller R channel Logic //
