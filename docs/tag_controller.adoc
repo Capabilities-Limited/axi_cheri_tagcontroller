@@ -116,7 +116,8 @@ zero until initialised following a hardware reset or reconfiguration.
 
 ==== Serving
 Note that AXI has an alignment requirement of 4KiB on all accesses. As covered
-memory has a stronger alignment requirement than this, all accesses will either
+memory has an alignment requirement at least as strong as this (see the
+`covered_align` parameter), all accesses will either
 fall entirely inside or entirely outside the covered region.
 
 All requests on the {tag_sub} port where any byte falls within the tag table
