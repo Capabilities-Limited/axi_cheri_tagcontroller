@@ -348,8 +348,8 @@ request channels into the tagged data subordinate port.
 
 ==== Unconfigured (bit 3)
 This indicates that the tag controller is in the {Unconfigured} state, either
-after reset and prior to start (if {init_start} is not set), or after one of
-the configuration registers was written and prior to start. When set, the tag
+after reset and prior to start (if {init_start} is not set), or after a stop
+command once flushing is complete and prior to start. When set, the tag
 controller will ignore tags on {tag_sub} writes, return zero tags on {tag_sub}
 reads, and stop issuing requests to a backing tag table.
 
@@ -408,10 +408,11 @@ This register allows control of the tag controller.
 ====
 This interface may be changed to separate the fields more clearly. The current
 idea is to ensure commands are a byte apart to allow them to be protected by
-separate capabilities.
+separate capabilities. Until then, a write that sets several command bits
+performs a single command, with priority to start, then resume, then stop.
 ====
 
-.Status register
+.Control register
 [cols="~,~,~,~,~,~,~,~,~", options="header"]
 |===
 | Bits | 63-25 | 24 | 23-17 | 16 | 15-9 | 8 | 7-1 | 0
@@ -427,8 +428,9 @@ separate capabilities.
 | {start}
 |===
 
-Writes to reserved bits are ignored. Writes must be one-hot: other writes will
-be ignored.
+Writes to reserved bits are ignored. A command that does not apply in the
+current state is ignored. The lock bit can be set in the same write as another
+command.
 
 ==== Start (bit 0)
 Setting this bit to 1 causes the tag controller to deassert ready on its
@@ -454,7 +456,8 @@ Setting this bit to 1 causes the tag controller to deassert ready on its
 {tag_sub} interface AW and AR channels (leaving W ready high if required for
 still pending data beat drainage), resolve all outstanding requests, then enter
 the {Flushing} state. The tag controller will write all of its cache out to the
-backing tag table via the {utag_mgr} port, then return to the {Serving} state.
+backing tag table via the {utag_mgr} port, then return to the {Unconfigured}
+state.
 This can be set when the tag controller is unlocked or when
 {allow_flush_when_locked} is set. Otherwise, this has no effect when the tag
 controller is locked.
@@ -466,24 +469,28 @@ This cannot be undone except through reset.
 
 === covered_base (0x0010)
 This is the lowest address for which the tag controller will manage tags.
-Writing this field (while unlocked) causes the tag controller to enter the
-{Unconfigured} state. The base is a 64-bit value with an 8KiB alignment
-requirement. Attempting to set this to an unaligned value will trigger an error
-reported in the `status` register. Reading this field reports the last
+This field can only be written while the tag controller is unlocked and in the
+{Unconfigured} state, and writes in any other state are ignored. The base is a
+64-bit value with the alignment requirement of the `covered_align` parameter
+(4KiB by default). Attempting to set this to an unaligned value will trigger an
+error reported in the `status` register. Reading this field reports the last
 (unlocked) write to the field.
 
 === covered_top (0x0018)
 This is the highest address (exclusive) for which the tag controller will
-manage tags. Writing this field (while unlocked) causes the tag controller to
-enter the {Unconfigured} state. The top is a 64-bit value with an 8KiB
-alignment requirement. Attempting to set this to an unaligned value will
+manage tags. This field can only be written while the tag controller is
+unlocked and in the {Unconfigured} state, and writes in any other state are
+ignored. The top is a
+64-bit value with the alignment requirement of the `covered_align` parameter
+(4KiB by default). Attempting to set this to an unaligned value will
 trigger an error reported in the `status` register. Reading this field reports
 the last (unlocked) write to the field.
 
 === tag_table_base (0x0020)
-This is the lowest address to be used for storing the tag table. Writing this
-field (while unlocked) causes the tag controller to enter the {Unconfigured}
-state. The tag table base is a 64-bit value with a 64B alignment requirement.
+This is the lowest address to be used for storing the tag table. This field can
+only be written while the tag controller is unlocked and in the {Unconfigured}
+state, and writes in any other state are ignored. The tag table base is a
+64-bit value with a 64B alignment requirement.
 Attempting to set this to an unaligned value will trigger an error in the
 `status` register. Reading this field reports the last (unlocked) write to the
 field.
@@ -553,7 +560,7 @@ data memory. This means each leaf cacheline stores 4KiB / 128 = 32B, or 256
 bits. Each root table bit covers a single leaf cacheline. The leaf table
 storage in DRAM starts at `tag_table_base`, with the root table following
 immediately after (start aligned to 64B): `root_table_base = tag_table_base +
-alignUp64B((covered_top - covered_base)/256)`. The calculation of the backing
+alignUp64B((covered_top - covered_base)/128)`. The calculation of the backing
 DRAM addresses of the leaf and root bits for the capability at address
 `covered_base + a_cap` is as follows:
 
@@ -621,8 +628,8 @@ requests, and issued through the lookup engine memory interface.
 The root init module has a write interface to the root store (into the root
 cache). It also receives as input a root table size and a start signal to
 trigger the initialisation, and produces as output a ready signal when no
-longer busy initialising the root store. Note, the start signal is currently
-only asserted on reset from the parent module.
+longer busy initialising the root store. The start signal comes from the parent
+module when the tag controller enters the {Zeroing} state.
 
 When started, the module enters an INIT state where it both sends write
 requests of 0 data to the root store, and listens for responses. It counts
@@ -675,7 +682,7 @@ root read response has been received, a root write response has been received,
 and a leaf write response has been received. It tracks whether the write is
 non-zero, and if the write needs to synthesize a new line of zeros (with added
 ones in the appropriate location) when writing non-zero tags upon transitioning
-from a 0 root, together with the nec·essary counters of flits sent and
+from a 0 root, together with the necessary counters of flits sent and
 responses received. It also holds on to the relevant information from the
 original request in order to synthesise the appropriate final response (in
 particular the original ID of the request).
@@ -728,18 +735,18 @@ the {Zeroing} state on reset. Otherwise, the tag controller will enter the
 {Unconfigured} state.
 
 | init_locked
-| 1’b0
-| NOTE: Indicate the tag controller should be locked on reset, preventing all dynamic
+| 1’b1
+| Indicate the tag controller should be locked on reset, preventing all dynamic
 configuration.
 
 | allow_resume
 | 1’b0
-| NOTE: Indicate the tag controller is able to resume, picking up backing tags from
+| Indicate the tag controller is able to resume, picking up backing tags from
 DRAM without zeroing them.
 
 | allow_flush_when_locked
 | 1’b0
-| NOTE: Indicate the tag controller can be flushed while the configuration interface
+| Indicate the tag controller can be flushed while the configuration interface
 is locked.
 
 | grouping_factor
@@ -783,7 +790,7 @@ However, for small caches, we further increase the size to avoid aliasing effect
 | Indicate the required byte alignment for tag store region base and top addresses.
 
 | max_trans
-| 10
+| 8
 | Indicate the maximum number of concurrent transactions.
 
 | perf_counters
@@ -811,12 +818,12 @@ However, for small caches, we further increase the size to avoid aliasing effect
 | slv_req_t
 | logic
 | Indicate {tag_sub} and {cfg_sub} request type. Should be defined using
-`AXI_TYPEDEF_REQ_T
+`AXI_TYPEDEF_REQ_T`.
 
 | slv_resp_t
 | logic
 | Indicate {tag_sub} and {cfg_sub} response type. Should be defined using
-`AXI_TYPEDEF_REQ_T
+`AXI_TYPEDEF_RESP_T`.
 
 | mst_req_t
 | logic
