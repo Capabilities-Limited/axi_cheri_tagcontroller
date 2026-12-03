@@ -68,6 +68,8 @@ package axi_tagctrl_pkg;
     logic rtab_rollback;
     logic stall_refill;
     logic stall;
+    logic ecc_cor_err;  // ECC error corrected (directory or data)
+    logic ecc_unc_err;  // ECC error detected but not corrected (directory or data)
   } hpdcache_events_t;
 
   typedef struct packed {
