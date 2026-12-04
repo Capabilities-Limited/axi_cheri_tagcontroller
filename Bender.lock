@@ -37,7 +37,7 @@ packages:
       Git: https://github.com/pulp-platform/common_verification.git
     dependencies: []
   hpdcache:
-    revision: 8924e0d7ce1430f226b6c53b63edd1ace7c47f6a
+    revision: 693f095402fda3beac3edff211668201ba5b4fc1
     version: null
     source:
       Git: https://github.com/Capabilities-Limited/cv-hpdcache.git
