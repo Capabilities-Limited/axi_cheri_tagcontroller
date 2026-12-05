@@ -36,15 +36,17 @@ module tag_lookup_engine_table_lookups_read #(
 );
 
   localparam int unsigned SB_IDX_W = $clog2(MAX_IN_FLIGHT);
+  localparam int unsigned ROOT_IDX_SHIFT = $clog2(GROUPING_FACTOR);
   localparam int unsigned LEAF_FLIT_SHIFT = $clog2(BITS_PER_LEAF_FLIT);
   localparam int unsigned ROOT_DATA_W = $bits(root_resp_i.data);
   localparam int unsigned ROOT_DATA_IDX_W = (ROOT_DATA_W > 1) ? $clog2(ROOT_DATA_W) : 1;
 
-  function automatic tag_req_t desc_with_addr(tag_req_t desc, axi_addr_t addr);
-    automatic tag_req_t ret;
-    ret = desc;
-    ret.a_x_addr = addr;
-    return ret;
+  function automatic tag_req_t lookup_req(logic [SB_IDX_W-1:0] slot, axi_addr_t addr);
+    tag_req_t req = '0;
+    req.a_x_id[SB_IDX_W-1:0] = slot;
+    req.a_x_addr = addr;
+    req.x_last = 1'b1;
+    return req;
   endfunction
 
   // Each lookup needs one bit from the root flit and the metadata for an all-zero response.
@@ -65,8 +67,7 @@ module tag_lookup_engine_table_lookups_read #(
     logic leaf_received;
     root_result_t root_resp;
     leaf_read_resp_t leaf_resp;
-    axi_addr_t root_idx;
-    tag_req_t req_payload;
+    axi_addr_t addr;
     logic [$bits(req_i.a_x_id)-1:0] og_id;
     logic leaf_retry_sent;
   } sb_entry_t;
@@ -125,9 +126,7 @@ module tag_lookup_engine_table_lookups_read #(
       sb_alloc.leaf_sent = 1'b0;
       sb_alloc.root_received = 1'b0;
       sb_alloc.leaf_received = 1'b0;
-      sb_alloc.root_idx = entry_addr >> $clog2(GROUPING_FACTOR);
-      sb_alloc.req_payload = desc_with_addr(req_i, entry_addr);
-      sb_alloc.req_payload.extra_flits = '0;
+      sb_alloc.addr = entry_addr;
       sb_alloc.og_id = req_i.a_x_id;
       sb_alloc.leaf_retry_sent = 1'b0;
       alloc_ptr_d = alloc_ptr_q + 1;
@@ -148,9 +147,7 @@ module tag_lookup_engine_table_lookups_read #(
       // ... until we find an allocated entry without the root request sent
       if (sb_r[idx].allocated && !sb_r[idx].root_sent) begin
         root_req_valid_o = 1'b1;
-        root_req_o = desc_with_addr(sb_r[idx].req_payload, sb_r[idx].root_idx);
-        root_req_o.a_x_id = '0;
-        root_req_o.a_x_id[SB_IDX_W-1:0] = idx; // use scoreboard idx as id
+        root_req_o = lookup_req(idx, sb_r[idx].addr >> ROOT_IDX_SHIFT);
         if (root_req_ready_i) sb_d[idx].root_sent = 1'b1;
         break; // maximum 1 request per cycle
       end
@@ -170,9 +167,7 @@ module tag_lookup_engine_table_lookups_read #(
                      !sb_r[idx].leaf_resp.hit && !sb_r[idx].leaf_retry_sent;
       if (retry_needed) begin
         leaf_req_valid_o = 1'b1;
-        leaf_req_o = sb_r[idx].req_payload;
-        leaf_req_o.a_x_id = '0;
-        leaf_req_o.a_x_id[SB_IDX_W-1:0] = idx;
+        leaf_req_o = lookup_req(idx, sb_r[idx].addr);
         if (leaf_req_ready_i) begin
           sb_d[idx].leaf_retry_sent = 1'b1;
           sb_d[idx].leaf_received = 1'b0;
@@ -193,9 +188,7 @@ module tag_lookup_engine_table_lookups_read #(
                           sb_r[idx].root_resp.has_leaf;
           if (!sb_r[idx].root_received || root_has_leaf) begin
             leaf_req_valid_o = 1'b1;
-            leaf_req_o = sb_r[idx].req_payload;
-            leaf_req_o.a_x_id = '0;
-            leaf_req_o.a_x_id[SB_IDX_W-1:0] = idx;
+            leaf_req_o = lookup_req(idx, sb_r[idx].addr);
             leaf_req_speculative_o = !sb_r[idx].root_received;
             if (leaf_req_ready_i) sb_d[idx].leaf_sent = 1'b1;
             break;
@@ -210,7 +203,7 @@ module tag_lookup_engine_table_lookups_read #(
     if (root_resp_valid_i) begin
       automatic logic [SB_IDX_W-1:0] r_idx = root_resp_i.id[SB_IDX_W-1:0];
       automatic logic [ROOT_DATA_IDX_W-1:0] bit_idx =
-          sb_r[r_idx].root_idx[ROOT_DATA_IDX_W-1:0];
+          ROOT_DATA_IDX_W'(sb_r[r_idx].addr >> ROOT_IDX_SHIFT);
       sb_d[r_idx].root_received = 1'b1;
       sb_d[r_idx].root_resp = '{
           has_leaf: root_resp_i.data[(ROOT_DATA_W > 1) ? bit_idx : '0],
