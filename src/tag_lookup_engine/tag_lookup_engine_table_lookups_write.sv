@@ -55,29 +55,19 @@ module tag_lookup_engine_table_lookups_write #(
 );
 
   localparam int unsigned SB_IDX_W = $clog2(MAX_IN_FLIGHT);
+  localparam int unsigned ROOT_IDX_SHIFT = $clog2(GROUPING_FACTOR);
   localparam int unsigned LEAF_FLIT_SHIFT = $clog2(BITS_PER_LEAF_FLIT);
   localparam int unsigned ROOT_DATA_W = $bits(root_data_o.data);
   localparam int unsigned ROOT_BIT_IDX_W = (ROOT_DATA_W > 1) ? $clog2(ROOT_DATA_W) : 1;
   localparam int unsigned LEAF_FLITS = (GROUPING_FACTOR + BITS_PER_LEAF_FLIT - 1) / BITS_PER_LEAF_FLIT;
   localparam int unsigned FLIT_CNT_W = (LEAF_FLITS > 1) ? $clog2(LEAF_FLITS) : 1;
 
-  function automatic tag_req_t desc_with_addr(tag_req_t desc, axi_addr_t addr);
-    automatic tag_req_t ret;
-    ret = desc;
-    ret.a_x_addr = addr;
-    return ret;
-  endfunction
-
-  function automatic tag_req_t simple_read_desc(axi_slv_id_t id, axi_addr_t addr);
-    tag_req_t ret = '0;
-    ret.a_x_id = id;
-    ret.a_x_addr = addr;
-    ret.a_x_len = '0;
-    ret.a_x_size = '0;
-    ret.a_x_burst = '0;
-    ret.x_resp = '0;
-    ret.x_last = 1'b1;
-    return ret;
+  function automatic tag_req_t lookup_req(logic [SB_IDX_W-1:0] slot, axi_addr_t addr);
+    tag_req_t req = '0;
+    req.a_x_id[SB_IDX_W-1:0] = slot;
+    req.a_x_addr = addr;
+    req.x_last = 1'b1;
+    return req;
   endfunction
 
   // Scoreboard tracking structure
@@ -99,8 +89,8 @@ module tag_lookup_engine_table_lookups_write #(
     logic [FLIT_CNT_W-1:0] leaf_wr_resp_cnt;
     logic leaf_wr_received;
     logic leaf_wr_resp;
-    axi_addr_t root_idx;
-    tag_req_t req;
+    axi_addr_t addr;
+    axi_slv_id_t og_id;
     leaf_data_req_t data;
   } sb_entry_t;
 
@@ -132,7 +122,6 @@ module tag_lookup_engine_table_lookups_write #(
   logic root_wr_rd_ready, root_wr_needed;
   logic leaf_wr_rd_ready, leaf_wr_needed;
   axi_addr_t leaf_wr_line_addr;
-  tag_req_t leaf_wr_temp_req;
   logic [FLIT_CNT_W-1:0] leaf_wr_current_req_flit;
   logic [FLIT_CNT_W-1:0] leaf_wr_current_data_flit;
   logic [FLIT_CNT_W-1:0] leaf_wr_target_flit;
@@ -185,9 +174,8 @@ module tag_lookup_engine_table_lookups_write #(
       sb_alloc.leaf_wr_data_flit_cnt = '0;
       sb_alloc.leaf_wr_resp_cnt = '0;
       sb_alloc.leaf_wr_received = 1'b0;
-      sb_alloc.root_idx = entry_addr >> $clog2(GROUPING_FACTOR);
-      sb_alloc.req = desc_with_addr(req_i, entry_addr);
-      sb_alloc.req.extra_flits = '0;
+      sb_alloc.addr = entry_addr;
+      sb_alloc.og_id = req_i.a_x_id;
       sb_alloc.data = data_i;
       alloc_ptr_d = alloc_ptr_q + 1;
       alloc_cnt_d = last_entry ? '0 : alloc_cnt_q + 1;
@@ -220,14 +208,14 @@ module tag_lookup_engine_table_lookups_write #(
       for (int unsigned j = 0; j < i; j++) begin
         automatic logic [SB_IDX_W-1:0] older = retire_ptr_q + j;
         if (sb_r[older].allocated
-            && 8'(sb_r[older].root_idx) == 8'(sb_r[idx].root_idx)
+            && 8'(sb_r[older].addr >> ROOT_IDX_SHIFT) == 8'(sb_r[idx].addr >> ROOT_IDX_SHIFT)
             && !(sb_r[older].root_rd_received && (sb_r[older].root_is_one
                  || !sb_r[older].write_is_nonzero || sb_r[older].root_wr_received)))
           root_unsettled = 1'b1;
       end
       if (sb_r[idx].allocated && !sb_r[idx].root_rd_sent && !root_unsettled) begin
         root_rd_req_valid_o = 1'b1;
-        root_rd_req_o = simple_read_desc(idx, sb_r[idx].root_idx);
+        root_rd_req_o = lookup_req(idx, sb_r[idx].addr >> ROOT_IDX_SHIFT);
         if (root_rd_req_ready_i) sb_d[idx].root_rd_sent = 1'b1;
         break;
       end
@@ -236,7 +224,7 @@ module tag_lookup_engine_table_lookups_write #(
     root_rd_resp_ready_o = 1'b1;
     if (root_rd_resp_valid_i) begin
       automatic logic [SB_IDX_W-1:0] resp_idx = root_rd_resp_i.id[SB_IDX_W-1:0];
-      automatic logic [ROOT_BIT_IDX_W-1:0] bit_idx = sb_r[resp_idx].root_idx[ROOT_BIT_IDX_W-1:0];
+      automatic logic [ROOT_BIT_IDX_W-1:0] bit_idx = ROOT_BIT_IDX_W'(sb_r[resp_idx].addr >> ROOT_IDX_SHIFT);
       root_rd_received[resp_idx] = 1'b1;
       sb_d[resp_idx].root_rd_received = root_rd_received[resp_idx];
 
@@ -266,7 +254,7 @@ module tag_lookup_engine_table_lookups_write #(
     for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
       automatic logic root_wr_sent, root_wr_data_sent;
       automatic logic [SB_IDX_W-1:0] req_idx = retire_ptr_q + i;
-      automatic logic [ROOT_BIT_IDX_W-1:0] bit_idx = sb_r[req_idx].root_idx[ROOT_BIT_IDX_W-1:0];
+      automatic logic [ROOT_BIT_IDX_W-1:0] bit_idx = ROOT_BIT_IDX_W'(sb_r[req_idx].addr >> ROOT_IDX_SHIFT);
       //root_wr_rd_ready = sb_r[req_idx].write_is_nonzero || root_rd_received[req_idx];
       //root_wr_rd_ready = root_rd_received[req_idx];
       root_wr_rd_ready = sb_r[req_idx].root_rd_received;
@@ -278,9 +266,7 @@ module tag_lookup_engine_table_lookups_write #(
       if (sb_r[req_idx].allocated && root_wr_rd_ready && root_wr_needed) begin
         if (!root_wr_sent) begin
           root_req_valid_o = 1'b1;
-          root_req_o = desc_with_addr(sb_r[req_idx].req, sb_r[req_idx].root_idx);
-          root_req_o.a_x_id = '0;
-          root_req_o.a_x_id[SB_IDX_W-1:0] = req_idx;
+          root_req_o = lookup_req(req_idx, sb_r[req_idx].addr >> ROOT_IDX_SHIFT);
           if (root_req_ready_i) root_wr_sent = 1'b1;
         end
         if (!root_wr_data_sent) begin
@@ -319,20 +305,18 @@ module tag_lookup_engine_table_lookups_write #(
       //if (sb_r[req_idx].allocated && leaf_wr_rd_ready && leaf_wr_needed && root_rd_received[req_idx]) begin
       if (sb_r[req_idx].allocated && leaf_wr_rd_ready && leaf_wr_needed && sb_r[req_idx].root_rd_received) begin
         // More flits to go? otherwise, continue to next entry
-        leaf_wr_line_addr = sb_r[req_idx].req.a_x_addr & ~((axi_addr_t'(1) << $clog2(GROUPING_FACTOR)) - 1);
+        leaf_wr_line_addr = sb_r[req_idx].addr & ~((axi_addr_t'(1) << ROOT_IDX_SHIFT) - 1);
         if (!sb_r[req_idx].leaf_wr_sent || !sb_r[req_idx].leaf_wr_data_sent) begin
           // request
           leaf_wr_current_req_flit = sb_r[req_idx].leaf_wr_req_flit_cnt;
           if (!sb_r[req_idx].leaf_wr_sent) begin
             //if (leaf_wr_synth_zero_line[req_idx]) begin
             if (sb_r[req_idx].leaf_wr_synth_zero_line) begin
-              leaf_wr_temp_req = desc_with_addr(sb_r[req_idx].req, leaf_wr_line_addr + (axi_addr_t'(leaf_wr_current_req_flit) << LEAF_FLIT_SHIFT));
+              leaf_req_o = lookup_req(req_idx, leaf_wr_line_addr +
+                                      (axi_addr_t'(leaf_wr_current_req_flit) << LEAF_FLIT_SHIFT));
             end else begin
-              leaf_wr_temp_req = desc_with_addr(sb_r[req_idx].req, sb_r[req_idx].req.a_x_addr);
+              leaf_req_o = lookup_req(req_idx, sb_r[req_idx].addr);
             end
-            leaf_wr_temp_req.a_x_id = '0;
-            leaf_wr_temp_req.a_x_id[SB_IDX_W-1:0] = req_idx;
-            leaf_req_o = leaf_wr_temp_req;
             leaf_req_valid_o = 1'b1;
             // send the req
             if (leaf_req_ready_i) begin
@@ -347,7 +331,7 @@ module tag_lookup_engine_table_lookups_write #(
           // data
           leaf_wr_current_data_flit = sb_r[req_idx].leaf_wr_data_flit_cnt;
           if (!sb_r[req_idx].leaf_wr_data_sent) begin
-            leaf_wr_target_flit = (LEAF_FLITS > 1) ? sb_r[req_idx].req.a_x_addr[LEAF_FLIT_SHIFT +: FLIT_CNT_W] : '0;
+            leaf_wr_target_flit = (LEAF_FLITS > 1) ? sb_r[req_idx].addr[LEAF_FLIT_SHIFT +: FLIT_CNT_W] : '0;
 
             leaf_data_o.data = sb_r[req_idx].data.data;
             leaf_data_o.bit_en = sb_r[req_idx].data.bit_en;
@@ -406,7 +390,7 @@ module tag_lookup_engine_table_lookups_write #(
       if (root_rd_done && root_wr_done && leaf_wr_done) begin
         resp_valid_o = curr_sb.last_of_req; // only last response triggers overall response
         resp_o = curr_sb.leaf_wr_resp;
-        resp_o.id = curr_sb.req.a_x_id;
+        resp_o.id = curr_sb.og_id;
         if (err_resp_q != axi_pkg::RESP_OKAY) resp_o.resp = err_resp_q;
 
         if (resp_ready_i || !curr_sb.last_of_req) begin
@@ -448,7 +432,7 @@ module tag_lookup_engine_table_lookups_write #(
         automatic logic [SB_IDX_W-1:0] older = retire_ptr_q + j;
         if (j < age) begin
           assert_leaf_wr_order :
-          assert (!(sb_q[older].allocated && sb_q[older].root_idx == sb_q[idx].root_idx
+          assert (!(sb_q[older].allocated && (sb_q[older].addr >> ROOT_IDX_SHIFT) == (sb_q[idx].addr >> ROOT_IDX_SHIFT)
                     && (sb_q[older].write_is_nonzero || sb_q[older].root_is_one)
                     && !sb_q[older].leaf_wr_received))
           else $error("Leaf write of entry %0d overtakes older entry %0d under the same root bit",
