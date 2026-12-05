@@ -444,9 +444,9 @@ module axi_tagctrl_top #(
       .ready_i   (tagctrl_w_ready)
   );
 
-  // FIFO between tag B slave and tagctrl B master
+  // Register the tag write response before merging it with the memory response.
   stream_fifo #(
-      .FALL_THROUGH(1'b1),
+      .FALL_THROUGH(1'b0),
       .DEPTH       (Cfg.TagBFifoDepth),
       .T           (slv_b_chan_t)
   ) i_stream_fifo_tagc_b (
@@ -600,6 +600,33 @@ module axi_tagctrl_top #(
   slv_req_t  slv_req_split;
   slv_resp_t slv_resp_split;
 
+  slv_req_t  slv_req_splitter_in;
+  slv_resp_t slv_resp_splitter_out;
+  slv_b_chan_t split_b;
+  logic split_b_valid, split_b_ready;
+
+  // Cut the merged write response between the splitter and the hazard filter.
+  always_comb begin
+    slv_req_splitter_in = slv_req_ordered;
+    slv_req_splitter_in.b_ready = split_b_ready;
+    slv_resp_ordered = slv_resp_splitter_out;
+    slv_resp_ordered.b = split_b;
+    slv_resp_ordered.b_valid = split_b_valid;
+  end
+
+  spill_register #(
+      .T(slv_b_chan_t)
+  ) i_split_b_cut (
+      .clk_i,
+      .rst_ni,
+      .valid_i(slv_resp_splitter_out.b_valid),
+      .ready_o(split_b_ready),
+      .data_i (slv_resp_splitter_out.b),
+      .valid_o(split_b_valid),
+      .ready_i(slv_req_ordered.b_ready),
+      .data_o (split_b)
+  );
+
   axi_burst_splitter_gran #(
       .MaxReadTxns   (max_trans),
       .MaxWriteTxns  (max_trans),
@@ -618,8 +645,8 @@ module axi_tagctrl_top #(
       .clk_i,
       .rst_ni,
       .len_limit_i (axi_pkg::len_t'(MaxFragmentFlits - 1)),
-      .slv_req_i   (slv_req_ordered),
-      .slv_resp_o  (slv_resp_ordered),
+      .slv_req_i   (slv_req_splitter_in),
+      .slv_resp_o  (slv_resp_splitter_out),
       .mst_req_o   (slv_req_split),
       .mst_resp_i  (slv_resp_split)
   );
