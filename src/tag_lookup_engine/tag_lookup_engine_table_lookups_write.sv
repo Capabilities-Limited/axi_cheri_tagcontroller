@@ -206,11 +206,12 @@ module tag_lookup_engine_table_lookups_write #(
 
     // root reads //
     ////////////////
-    // send needed root read requests, oldest first. An entry waits while an older entry under
-    // the same root bit has not settled it: not read it yet, or read 0 for a non-zero write and
-    // not had its root write acknowledged. Reading earlier could return a stale 0, and the zero
-    // line synthesized on it would erase the older entry's tags. Entries under other root bits
-    // go ahead.
+    // Send needed root read requests, oldest first. An entry waits for older entries
+    // with the same 8-bit conflict key (root_idx[11:4]) to settle their root bits.
+    // The key covers the set index and four bits within a 256-bit root cache line.
+    // A collision can delay a different root bit, but equal root bits always match.
+    // Reading an unsettled root bit could return a stale 0 and trigger a zero-line write
+    // that erases an older entry's tags.
     root_rd_req_valid_o = 1'b0;
     root_rd_req_o = '0;
     for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
@@ -218,7 +219,8 @@ module tag_lookup_engine_table_lookups_write #(
       automatic logic root_unsettled = 1'b0;
       for (int unsigned j = 0; j < i; j++) begin
         automatic logic [SB_IDX_W-1:0] older = retire_ptr_q + j;
-        if (sb_r[older].allocated && sb_r[older].root_idx == sb_r[idx].root_idx
+        if (sb_r[older].allocated
+            && 8'(sb_r[older].root_idx >> 4) == 8'(sb_r[idx].root_idx >> 4)
             && !(sb_r[older].root_rd_received && (sb_r[older].root_is_one
                  || !sb_r[older].write_is_nonzero || sb_r[older].root_wr_received)))
           root_unsettled = 1'b1;
