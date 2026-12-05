@@ -37,7 +37,8 @@ module tag_lookup_engine_table_lookups_read #(
 
   localparam int unsigned SB_IDX_W = $clog2(MAX_IN_FLIGHT);
   localparam int unsigned LEAF_FLIT_SHIFT = $clog2(BITS_PER_LEAF_FLIT);
-  localparam int unsigned ROOT_DATA_IDX_W = $clog2($bits(root_resp_i.data));
+  localparam int unsigned ROOT_DATA_W = $bits(root_resp_i.data);
+  localparam int unsigned ROOT_DATA_IDX_W = (ROOT_DATA_W > 1) ? $clog2(ROOT_DATA_W) : 1;
 
   function automatic tag_req_t desc_with_addr(tag_req_t desc, axi_addr_t addr);
     automatic tag_req_t ret;
@@ -46,6 +47,15 @@ module tag_lookup_engine_table_lookups_read #(
     return ret;
   endfunction
 
+  // Each lookup needs one bit from the root flit and the metadata for an all-zero response.
+  typedef struct packed {
+    logic has_leaf;
+    axi_pkg::resp_t resp;
+    logic last;
+    logic aborted;
+    logic hit;
+  } root_result_t;
+
   // Scoreboard for tag read requests
   typedef struct packed {
     logic allocated;
@@ -53,7 +63,7 @@ module tag_lookup_engine_table_lookups_read #(
     logic leaf_sent;
     logic root_received;
     logic leaf_received;
-    root_read_resp_t root_resp;
+    root_result_t root_resp;
     leaf_read_resp_t leaf_resp;
     axi_addr_t root_idx;
     tag_req_t req_payload;
@@ -155,7 +165,7 @@ module tag_lookup_engine_table_lookups_read #(
     for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
       automatic logic [SB_IDX_W-1:0] idx = retire_ptr_q + i;
       root_has_leaf = sb_r[idx].root_received &&
-                      sb_r[idx].root_resp.data[sb_r[idx].root_idx[ROOT_DATA_IDX_W-1:0]];
+                      sb_r[idx].root_resp.has_leaf;
       retry_needed = sb_r[idx].allocated && root_has_leaf && sb_r[idx].leaf_received &&
                      !sb_r[idx].leaf_resp.hit && !sb_r[idx].leaf_retry_sent;
       if (retry_needed) begin
@@ -180,7 +190,7 @@ module tag_lookup_engine_table_lookups_read #(
         automatic logic [SB_IDX_W-1:0] idx = retire_ptr_q + i;
         if (sb_r[idx].allocated && !sb_r[idx].leaf_sent) begin
           root_has_leaf = sb_r[idx].root_received &&
-                          sb_r[idx].root_resp.data[sb_r[idx].root_idx[ROOT_DATA_IDX_W-1:0]];
+                          sb_r[idx].root_resp.has_leaf;
           if (!sb_r[idx].root_received || root_has_leaf) begin
             leaf_req_valid_o = 1'b1;
             leaf_req_o = sb_r[idx].req_payload;
@@ -199,8 +209,16 @@ module tag_lookup_engine_table_lookups_read #(
     root_resp_ready_o = 1'b1;
     if (root_resp_valid_i) begin
       automatic logic [SB_IDX_W-1:0] r_idx = root_resp_i.id[SB_IDX_W-1:0];
+      automatic logic [ROOT_DATA_IDX_W-1:0] bit_idx =
+          sb_r[r_idx].root_idx[ROOT_DATA_IDX_W-1:0];
       sb_d[r_idx].root_received = 1'b1;
-      sb_d[r_idx].root_resp = root_resp_i;
+      sb_d[r_idx].root_resp = '{
+          has_leaf: root_resp_i.data[(ROOT_DATA_W > 1) ? bit_idx : '0],
+          resp: root_resp_i.resp,
+          last: root_resp_i.last,
+          aborted: root_resp_i.aborted,
+          hit: root_resp_i.hit
+      };
     end
 
     // leaf responses handling //
@@ -221,8 +239,7 @@ module tag_lookup_engine_table_lookups_read #(
     events_o.retire_root_zero = 1'b0;
     if (sb_r[retire_ptr_q].allocated) begin
       if (sb_r[retire_ptr_q].root_received) begin
-        root_has_leaf = sb_r[retire_ptr_q].root_resp.data[
-                          sb_r[retire_ptr_q].root_idx[ROOT_DATA_IDX_W-1:0]];
+        root_has_leaf = sb_r[retire_ptr_q].root_resp.has_leaf;
         if ((!root_has_leaf && !sb_r[retire_ptr_q].leaf_sent) || sb_r[retire_ptr_q].leaf_received) begin
           retry_needed = root_has_leaf && !sb_r[retire_ptr_q].leaf_resp.hit &&
                          !sb_r[retire_ptr_q].leaf_retry_sent;
