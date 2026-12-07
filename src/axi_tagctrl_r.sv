@@ -114,12 +114,12 @@ module axi_tagctrl_r #(
             tagctrl_desc_d.a_x_len = tagctrl_desc_q.a_x_len - 1;
           end
           // update the address
-          tagctrl_desc_d.a_x_addr = axi_pkg::aligned_addr(
-            tagctrl_desc_q.a_x_addr + axi_pkg::num_bytes(
+          if (tagctrl_desc_q.a_x_burst != axi_pkg::BURST_FIXED) begin
+            tagctrl_desc_d.a_x_addr = axi_pkg::aligned_addr(
+              tagctrl_desc_q.a_x_addr + axi_pkg::num_bytes(tagctrl_desc_q.a_x_size),
               tagctrl_desc_q.a_x_size
-            ),
-            tagctrl_desc_q.a_x_size
-          );
+            );
+          end
           load_desc = r_chan_slv_ready_i;
           r_chan_slv_o = tagctrl_desc_q.illegal_req ? '0 : mem_fifo_data;
           data_err = r_chan_slv_o.resp == axi_pkg::RESP_DECERR || r_chan_slv_o.resp == axi_pkg::RESP_SLVERR;
@@ -137,7 +137,8 @@ module axi_tagctrl_r #(
             r_chan_slv_o.user = '0;
           end
           // load more tags if needed
-          if ((tag_bit_ind == (TagFlitBits - 1) && tagctrl_desc_d.a_x_addr[0+:$clog2(
+          if (tagctrl_desc_q.a_x_burst != axi_pkg::BURST_FIXED &&
+              (tag_bit_ind == (TagFlitBits - 1) && tagctrl_desc_d.a_x_addr[0+:$clog2(
                   Cfg.CapSize/8
               )] == 0) && !last && r_chan_slv_ready_i && !tagctrl_desc_q.illegal_req) begin
             get_tags();

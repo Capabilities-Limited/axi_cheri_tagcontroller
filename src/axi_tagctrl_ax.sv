@@ -102,7 +102,10 @@ module axi_tagctrl_ax #(
   assign tagged_req = !ignore_tags_i
                       && ax_chan_slv_i.addr >= covered_base_addr_i
                       && ax_chan_slv_i.addr  <  covered_top_addr_i;
-  assign addr_last = ax_chan_slv_i.addr + (axi_addr_t'(1 + ax_chan_slv_i.len) << ax_chan_slv_i.size) - 1;
+  // FIXED repeats the first transfer, whose valid lanes end at the aligned beat boundary.
+  assign addr_last = axi_pkg::aligned_addr(ax_chan_slv_i.addr, ax_chan_slv_i.size) +
+                     ((axi_addr_t'(1) + ((ax_chan_slv_i.burst == axi_pkg::BURST_FIXED) ?
+                                        '0 : axi_addr_t'(ax_chan_slv_i.len))) << ax_chan_slv_i.size) - 1;
   localparam int unsigned FlitSpanBytes = TagFlitBits * (Cfg.CapSize / 8);
   localparam int unsigned lo = $clog2(FlitSpanBytes);
   axi_addr_t extra_flits;
@@ -206,6 +209,7 @@ module axi_tagctrl_ax #(
             a_x_addr: ax_chan_slv_i.addr,
             a_x_len: ax_chan_slv_i.len,
             a_x_size: ax_chan_slv_i.size,
+            a_x_burst: ax_chan_slv_i.burst,
             x_last: 1'b1,
             x_resp: illegal_req ? axi_pkg::RESP_DECERR : axi_pkg::RESP_OKAY,
             illegal_req: illegal_req,
