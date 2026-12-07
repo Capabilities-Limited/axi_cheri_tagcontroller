@@ -75,6 +75,10 @@ module axi_tagctrl_w #(
   localparam int unsigned TagFlitBits = $bits(tag_fifo_indata.data);
   typedef logic [TagFlitBits-1:0] axi_data_t;
   typedef logic [Cfg.AxiAddrWidth-1:0] axi_addr_t;
+  localparam int unsigned TagFlitBytes = TagFlitBits * (Cfg.CapSize / 8);
+  localparam int unsigned MaxWrapBytes = 16 * ($bits(w_chan_slv_i.data) / 8);
+  localparam int unsigned MaxWrapFlits = (MaxWrapBytes + TagFlitBytes - 1) / TagFlitBytes;
+  typedef logic [cf_math_pkg::idx_width(MaxWrapFlits)-1:0] wrap_idx_t;
 
   // This module is pipelined, but expects in-order responses currently,
   // as IDs are all set to `axi_tagctrl_pkg::AxReqId`
@@ -90,9 +94,10 @@ module axi_tagctrl_w #(
   //---------//
   desc_t tagctrl_desc_d, tagctrl_desc_q;
   logic load_desc;
-  enum logic {
+  enum logic [1:0] {
     IDLE,
-    SEND_W_CHANNEL
+    SEND_W_CHANNEL,
+    EMIT_WRAP_TAGS
   }
       state_d, state_q;
   // tag cache payload accumulation
@@ -100,6 +105,8 @@ module axi_tagctrl_w #(
   logic store_tagc_data;
   axi_data_t tagc_w_bit_en_d, tagc_w_bit_en_q;
   logic store_tagc_bit_en;
+  tagc_oup_t [MaxWrapFlits-1:0] wrap_tags_d, wrap_tags_q;
+  wrap_idx_t wrap_emit_d, wrap_emit_q;
 
   // Tag index bit (indicates if we are reading from a valid capability or not)
   logic [$clog2(TagFlitBits)-1:0] tag_bit_ind;
@@ -142,10 +149,18 @@ module axi_tagctrl_w #(
     automatic axi_addr_t addr;
     automatic logic flush_tags;
     automatic logic fixed_burst;
+    automatic logic wrap_burst;
     automatic logic stall;
+    automatic axi_addr_t wrap_mask;
+    automatic wrap_idx_t wrap_idx;
     addr = '0;
     flush_tags = 1'b0;
     fixed_burst = tagctrl_desc_q.a_x_burst == axi_pkg::BURST_FIXED;
+    wrap_burst = tagctrl_desc_q.a_x_burst == axi_pkg::BURST_WRAP;
+    wrap_mask = axi_addr_t'(tagctrl_desc_q.wrap_mask);
+    wrap_idx = wrap_idx_t'((tagctrl_desc_q.a_x_addr & wrap_mask) >> $clog2(TagFlitBytes));
+    wrap_tags_d = wrap_tags_q;
+    wrap_emit_d = wrap_emit_q;
     stall = 1'b0;
     // registers default values
     tagctrl_desc_d = tagctrl_desc_q;
@@ -174,10 +189,12 @@ module axi_tagctrl_w #(
           tagctrl_desc_q.a_x_addr + axi_pkg::num_bytes(tagctrl_desc_q.a_x_size),
           tagctrl_desc_q.a_x_size
         );
+        if (wrap_burst) addr = (tagctrl_desc_q.a_x_addr & ~wrap_mask) | (addr & wrap_mask);
         // send a tag store package if this is the last beat or
         // the tag bits surpassed the data width
-        flush_tags = (!fixed_burst && tag_bit_ind == (TagFlitBits - 1) && addr[0+:$clog2(Cfg.CapSize/8)] == 0)
-                     || w_chan_slv_i.last;
+        flush_tags = !wrap_burst &&
+                     ((!fixed_burst && tag_bit_ind == (TagFlitBits - 1) &&
+                       addr[0+:$clog2(Cfg.CapSize/8)] == 0) || w_chan_slv_i.last);
         // wait if any of the downstream FIFOs needed by this beat is full
         stall = w_mst_fifo_full
                 || (flush_tags && tag_fifo_full)
@@ -188,8 +205,15 @@ module axi_tagctrl_w #(
           w_mst_fifo_push = !tagctrl_desc_q.illegal_req;
           tagctrl_desc_d.a_x_addr = addr;
           load_desc = 1'b1;
-          // A FIXED burst can overwrite the same tag. The last effective write wins.
-          if (fixed_burst) begin
+          // WRAP can revisit the first tag flit. Keep its partial update until WLAST
+          // and then emit the flits in the same address order as the tag descriptor.
+          if (wrap_burst) begin
+            if (tagctrl_desc_q.tagged_req && (|w_chan_slv_i.strb)) begin
+              wrap_tags_d[wrap_idx].data[tag_bit_ind] |= w_chan_slv_i.user[0];
+              wrap_tags_d[wrap_idx].bit_en[tag_bit_ind] = 1'b1;
+            end
+          end else if (fixed_burst) begin
+            // A FIXED burst can overwrite the same tag. The last effective write wins.
             if (|w_chan_slv_i.strb) begin
               tagc_w_data_d[tag_bit_ind] = w_chan_slv_i.user[0];
               tagc_w_bit_en_d[tag_bit_ind] = 1'b1;
@@ -198,8 +222,8 @@ module axi_tagctrl_w #(
             tagc_w_data_d = tagc_w_data_q | (w_chan_slv_i.user << tag_bit_ind);
             tagc_w_bit_en_d = tagc_w_bit_en_q | (1 << tag_bit_ind);
           end
-          store_tagc_data = 1'b1;
-          store_tagc_bit_en = 1'b1;
+          store_tagc_data = !wrap_burst;
+          store_tagc_bit_en = !wrap_burst;
           if (flush_tags) begin
             tag_fifo_push = tagctrl_desc_q.tagged_req;
             tag_fifo_indata.data = tagc_w_data_d;
@@ -214,7 +238,24 @@ module axi_tagctrl_w #(
             b_fifo_indata.x_resp = tagctrl_desc_q.x_resp;
             b_fifo_indata.tagged_req = tagctrl_desc_q.tagged_req;
             b_fifo_indata.illegal_req = tagctrl_desc_q.illegal_req;
+            if (wrap_burst && tagctrl_desc_q.tagged_req) begin
+              state_d = EMIT_WRAP_TAGS;
+            end else begin
+              load_new_desc();
+            end
+          end
+        end
+      end
+      EMIT_WRAP_TAGS: begin
+        if (!tag_fifo_full) begin
+          tag_fifo_push = 1'b1;
+          tag_fifo_indata = wrap_tags_q[wrap_emit_q];
+          if (axi_pkg::len_t'(wrap_emit_q) == tagctrl_desc_q.extra_flits) begin
+            wrap_tags_d = '0;
+            wrap_emit_d = '0;
             load_new_desc();
+          end else begin
+            wrap_emit_d = wrap_emit_q + 1'b1;
           end
         end
       end
@@ -372,6 +413,8 @@ module axi_tagctrl_w #(
   `FFLARN(state_q, state_d, '1, IDLE, clk_i, rst_ni)
   `FFLARN(tagctrl_desc_q, tagctrl_desc_d, load_desc, '0, clk_i, rst_ni)
   `FFLARN(tagc_w_data_q, tagc_w_data_d, store_tagc_data, '0, clk_i, rst_ni)
+  `FFLARN(wrap_tags_q, wrap_tags_d, '1, '0, clk_i, rst_ni)
+  `FFLARN(wrap_emit_q, wrap_emit_d, '1, '0, clk_i, rst_ni)
   `FFLARN(tagc_w_bit_en_q, tagc_w_bit_en_d, store_tagc_bit_en, '0, clk_i, rst_ni)
 
 endmodule

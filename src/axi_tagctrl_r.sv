@@ -54,12 +54,24 @@ module axi_tagctrl_r #(
   logic load_desc;
   enum logic [1:0] {
     IDLE,
-    SEND_R_CHANNEL
+    SEND_R_CHANNEL,
+    LOAD_WRAP_TAGS
   }
       state_d, state_q;
   // AXI tag cache channel signals
   tagc_inp_t tagc_inp_r_d, tagc_inp_r_q;
   localparam int unsigned TagFlitBits = $bits(tagc_inp_r_q.data);
+  localparam int unsigned TagFlitBytes = TagFlitBits * (Cfg.CapSize / 8);
+  localparam int unsigned MaxWrapBytes = 16 * ($bits(r_chan_mst_i.data) / 8);
+  localparam int unsigned MaxWrapFlits = (MaxWrapBytes + TagFlitBytes - 1) / TagFlitBytes;
+  typedef logic [Cfg.AxiAddrWidth-1:0] axi_addr_t;
+  typedef logic [cf_math_pkg::idx_width(MaxWrapFlits)-1:0] wrap_idx_t;
+  typedef struct packed {
+    logic [TagFlitBits-1:0] data;
+    axi_pkg::resp_t resp;
+  } wrap_tag_t;
+  wrap_tag_t [MaxWrapFlits-1:0] wrap_tags_d, wrap_tags_q;
+  wrap_idx_t wrap_load_d, wrap_load_q;
   logic tagc_inp_r_valid_d, tagc_inp_r_valid_q;
   logic load_tags, load_tags_valid;
   // MEM FIFO control signals
@@ -88,6 +100,8 @@ module axi_tagctrl_r #(
     load_tags = 1'b0;
     tagc_inp_r_valid_d = tagc_inp_r_valid_q;
     load_tags_valid = 1'b0;
+    wrap_tags_d = wrap_tags_q;
+    wrap_load_d = wrap_load_q;
     mem_fifo_pop = 1'b0;
     // logic for handshake signals
     tagctrl_desc_ready_o = 1'b0;
@@ -100,6 +114,21 @@ module axi_tagctrl_r #(
       IDLE: begin
         load_new_desc_and_tags();
       end
+      LOAD_WRAP_TAGS: begin
+        // The lookup engine returns the window's tags in ascending address order.
+        // Buffer them so the data stream can start inside the window and wrap.
+        tagc_inp_r_ready_o = 1'b1;
+        if (tagc_inp_r_valid_i) begin
+          wrap_tags_d[wrap_load_q] = '{data: tagc_inp_r_i.data, resp: tagc_inp_r_i.resp};
+          if (axi_pkg::len_t'(wrap_load_q) == tagctrl_desc_q.extra_flits) begin
+            tagc_inp_r_valid_d = 1'b1;
+            load_tags_valid = 1'b1;
+            state_d = SEND_R_CHANNEL;
+          end else begin
+            wrap_load_d = wrap_load_q + 1'b1;
+          end
+        end
+      end
       SEND_R_CHANNEL: begin
         // To track number of response flits, decrement the a_x_len field.
         // Should align with the mem fifo data last field, but needed for the
@@ -107,6 +136,12 @@ module axi_tagctrl_r #(
         automatic logic last = tagctrl_desc_q.a_x_len == 0;
         automatic logic data_err = 1'b0;
         automatic logic tag_err = 1'b0;
+        automatic logic wrap_burst = tagctrl_desc_q.a_x_burst == axi_pkg::BURST_WRAP;
+        automatic axi_addr_t wrap_mask = axi_addr_t'(tagctrl_desc_q.wrap_mask);
+        automatic wrap_idx_t wrap_idx =
+            wrap_idx_t'((tagctrl_desc_q.a_x_addr & wrap_mask) >> $clog2(TagFlitBytes));
+        automatic wrap_tag_t tags = '{data: tagc_inp_r_q.data, resp: tagc_inp_r_q.resp};
+        if (wrap_burst && tagctrl_desc_q.tagged_req) tags = wrap_tags_q[wrap_idx];
         if (tagc_inp_r_valid_q && (!mem_fifo_empty || tagctrl_desc_q.illegal_req)) begin
           r_chan_slv_valid_o = 1'b1;
           if (r_chan_slv_ready_i) begin
@@ -119,25 +154,29 @@ module axi_tagctrl_r #(
               tagctrl_desc_q.a_x_addr + axi_pkg::num_bytes(tagctrl_desc_q.a_x_size),
               tagctrl_desc_q.a_x_size
             );
+            if (wrap_burst) begin
+              tagctrl_desc_d.a_x_addr = (tagctrl_desc_q.a_x_addr & ~wrap_mask) |
+                                        (tagctrl_desc_d.a_x_addr & wrap_mask);
+            end
           end
           load_desc = r_chan_slv_ready_i;
           r_chan_slv_o = tagctrl_desc_q.illegal_req ? '0 : mem_fifo_data;
           data_err = r_chan_slv_o.resp == axi_pkg::RESP_DECERR || r_chan_slv_o.resp == axi_pkg::RESP_SLVERR;
-          tag_err = tagc_inp_r_q.resp == axi_pkg::RESP_DECERR || tagc_inp_r_q.resp == axi_pkg::RESP_SLVERR;
+          tag_err = tags.resp == axi_pkg::RESP_DECERR || tags.resp == axi_pkg::RESP_SLVERR;
           // set id filled with the one from the descriptor
           r_chan_slv_o.id = tagctrl_desc_q.a_x_id;
           // set user field with the tag bit
-          r_chan_slv_o.user = (tagc_inp_r_q.data >> tag_bit_ind) & 1;
+          r_chan_slv_o.user = (tags.data >> tag_bit_ind) & 1;
           // set last field as appropriate
           r_chan_slv_o.last = last;
           // override resp field if required
           if (tagctrl_desc_q.x_resp != axi_pkg::RESP_OKAY) r_chan_slv_o.resp = tagctrl_desc_q.x_resp;
           if (tag_err) begin
-            if (!data_err) r_chan_slv_o.resp = tagc_inp_r_q.resp;
+            if (!data_err) r_chan_slv_o.resp = tags.resp;
             r_chan_slv_o.user = '0;
           end
           // load more tags if needed
-          if (tagctrl_desc_q.a_x_burst != axi_pkg::BURST_FIXED &&
+          if (!wrap_burst && tagctrl_desc_q.a_x_burst != axi_pkg::BURST_FIXED &&
               (tag_bit_ind == (TagFlitBits - 1) && tagctrl_desc_d.a_x_addr[0+:$clog2(
                   Cfg.CapSize/8
               )] == 0) && !last && r_chan_slv_ready_i && !tagctrl_desc_q.illegal_req) begin
@@ -178,8 +217,15 @@ module axi_tagctrl_r #(
     if (tagctrl_desc_valid_i) begin
       tagctrl_desc_d = tagctrl_desc_i;
       load_desc = 1'b1;
-      state_d = SEND_R_CHANNEL;
-      get_tags();
+      if (tagctrl_desc_i.tagged_req && tagctrl_desc_i.a_x_burst == axi_pkg::BURST_WRAP) begin
+        state_d = LOAD_WRAP_TAGS;
+        wrap_load_d = '0;
+        tagc_inp_r_valid_d = 1'b0;
+        load_tags_valid = 1'b1;
+      end else begin
+        state_d = SEND_R_CHANNEL;
+        get_tags();
+      end
     end else begin
       tagc_inp_r_valid_d = 1'b0;
       load_tags_valid = 1'b1;
@@ -230,6 +276,8 @@ module axi_tagctrl_r #(
   `FFLARN(state_q, state_d, '1, IDLE, clk_i, rst_ni)
   `FFLARN(tagctrl_desc_q, tagctrl_desc_d, load_desc, '0, clk_i, rst_ni)
   `FFLARN(tagc_inp_r_q, tagc_inp_r_d, load_tags, '0, clk_i, rst_ni)
+  `FFLARN(wrap_tags_q, wrap_tags_d, '1, '0, clk_i, rst_ni)
+  `FFLARN(wrap_load_q, wrap_load_d, '1, '0, clk_i, rst_ni)
   `FFLARN(tagc_inp_r_valid_q, tagc_inp_r_valid_d, load_tags_valid, '0, clk_i, rst_ni)
 
 endmodule
