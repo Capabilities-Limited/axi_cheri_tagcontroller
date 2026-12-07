@@ -15,7 +15,7 @@ packages:
     - common_cells
     - common_verification
   axi_capltd:
-    revision: c72961a34b2b7bb54a4a9f94bc8eb936c0635e4d
+    revision: f5fcd92059d27068deeed4771cba45679728a84e
     version: null
     source:
       Git: https://github.com/Capabilities-Limited/pulp_axi.git
