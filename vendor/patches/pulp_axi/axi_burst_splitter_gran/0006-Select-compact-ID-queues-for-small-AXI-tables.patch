@@ -1,0 +1,26 @@
+From f5fcd92059d27068deeed4771cba45679728a84e Mon Sep 17 00:00:00 2001
+From: Jonathan Woodruff <jonwoodruff@gmail.com>
+Date: Mon, 7 Dec 2026 22:52:18 +0000
+Subject: [PATCH] Select compact ID queues for small AXI tables
+
+(cherry picked from commit 829ded80f0403f3494c44fad00181e45900724a0)
+---
+ axi_burst_splitter_gran.sv | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/axi_burst_splitter_gran.sv b/axi_burst_splitter_gran.sv
+index 13a34c6..e4fa79d 100644
+--- a/axi_burst_splitter_gran.sv
++++ b/axi_burst_splitter_gran.sv
+@@ -788,7 +788,7 @@ module axi_burst_splitter_gran_counters #(
+ 
+   logic idq_inp_req, idq_inp_gnt,
+         idq_oup_gnt, idq_oup_valid, idq_oup_pop;
+-  id_queue #(
++  axi_id_queue #(
+     .ID_WIDTH ( $bits(id_t) ),
+     .CAPACITY ( MaxTxns     ),
+     .FULL_BW  ( FullBW      ),
+-- 
+2.39.5 (Apple Git-154)
+
