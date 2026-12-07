@@ -83,8 +83,9 @@ module axi_tagctrl_ax #(
   // Auxiliary signals
   // Tag address offset to fetch
   axi_addr_t tag_addr;
-  // last address of the access
-  axi_addr_t addr_last;
+  // Byte range touched by the transaction, independent of its beat order.
+  axi_addr_t addr_first, addr_last, burst_bytes, wrap_mask;
+  logic wrap_burst;
   // Whether the request attempts to directly access tags
   logic illegal_req;
   // Whether request is in the covered region
@@ -98,22 +99,26 @@ module axi_tagctrl_ax #(
   assign ax_mem_chan_mst_o = slv_chan_q;
   assign ax_mem_chan_valid_o = slv_chan_valid_q && !slv_illegal_q;
   assign ax_chan_ready_o = ~slv_chan_valid_q && ~tagc_desc_valid_q && ~tagctrl_desc_valid_q;
-  assign tag_addr = $unsigned(ax_chan_slv_i.addr - covered_base_addr_i) >> $clog2(Cfg.CapSize / 8);
+  assign tag_addr = $unsigned(addr_first - covered_base_addr_i) >> $clog2(Cfg.CapSize / 8);
   assign tagged_req = !ignore_tags_i
-                      && ax_chan_slv_i.addr >= covered_base_addr_i
-                      && ax_chan_slv_i.addr  <  covered_top_addr_i;
-  // FIXED repeats the first transfer, whose valid lanes end at the aligned beat boundary.
-  assign addr_last = axi_pkg::aligned_addr(ax_chan_slv_i.addr, ax_chan_slv_i.size) +
-                     ((axi_addr_t'(1) + ((ax_chan_slv_i.burst == axi_pkg::BURST_FIXED) ?
-                                        '0 : axi_addr_t'(ax_chan_slv_i.len))) << ax_chan_slv_i.size) - 1;
+                      && addr_first >= covered_base_addr_i
+                      && addr_first < covered_top_addr_i;
+  // FIXED repeats one beat. A legal WRAP visits its entire aligned power-of-two window.
+  assign burst_bytes = (axi_addr_t'(1) + ((ax_chan_slv_i.burst == axi_pkg::BURST_FIXED) ?
+                                          '0 : axi_addr_t'(ax_chan_slv_i.len))) << ax_chan_slv_i.size;
+  assign wrap_burst = ax_chan_slv_i.burst == axi_pkg::BURST_WRAP;
+  assign wrap_mask = wrap_burst ? burst_bytes - 1 : '0;
+  assign addr_first = ax_chan_slv_i.addr & ~wrap_mask;
+  assign addr_last = wrap_burst ? addr_first | wrap_mask :
+                     axi_pkg::aligned_addr(addr_first, ax_chan_slv_i.size) + burst_bytes - 1;
   localparam int unsigned FlitSpanBytes = TagFlitBits * (Cfg.CapSize / 8);
   localparam int unsigned lo = $clog2(FlitSpanBytes);
   axi_addr_t extra_flits;
   logic crosses_flit;
-  assign extra_flits = (addr_last >> lo) - (ax_chan_slv_i.addr >> lo);
+  assign extra_flits = (addr_last >> lo) - (addr_first >> lo);
   assign crosses_flit = extra_flits != 0;
   assign illegal_req = !ignore_tags_i
-                      && ((ax_chan_slv_i.addr < tag_store_top_addr_i
+                      && ((addr_first < tag_store_top_addr_i
                            && addr_last >= tag_store_base_addr_i)
                           || (tagged_req && crosses_flit && !AllowFlitCrossing));
   // Note: testing the start address of the access (as opposed to the end)
@@ -210,6 +215,8 @@ module axi_tagctrl_ax #(
             a_x_len: ax_chan_slv_i.len,
             a_x_size: ax_chan_slv_i.size,
             a_x_burst: ax_chan_slv_i.burst,
+            wrap_mask: wrap_mask[$bits(tagctrl_desc_q.wrap_mask)-1:0],
+            extra_flits: wrap_burst ? axi_pkg::len_t'(extra_flits) : '0,
             x_last: 1'b1,
             x_resp: illegal_req ? axi_pkg::RESP_DECERR : axi_pkg::RESP_OKAY,
             illegal_req: illegal_req,

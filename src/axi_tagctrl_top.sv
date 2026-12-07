@@ -145,6 +145,7 @@ module axi_tagctrl_top #(
     axi_pkg::len_t a_x_len;  // AXI burst length
     axi_pkg::size_t a_x_size;  // AXI burst size
     axi_pkg::burst_t a_x_burst;  // AXI burst type
+    logic [$clog2(16 * (axi_data_width / 8))-1:0] wrap_mask;  // WRAP window size minus one
     axi_pkg::resp_t x_resp;  // AXI response signal, for error propagation
     logic x_last;  // Last descriptor of a burst
     axi_pkg::len_t extra_flits;  // Tag flits spanned by req (minus 1)
