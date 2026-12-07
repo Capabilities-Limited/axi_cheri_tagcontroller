@@ -141,9 +141,11 @@ module axi_tagctrl_w #(
   always_comb begin : w_chan_ctrl
     automatic axi_addr_t addr;
     automatic logic flush_tags;
+    automatic logic fixed_burst;
     automatic logic stall;
     addr = '0;
     flush_tags = 1'b0;
+    fixed_burst = tagctrl_desc_q.a_x_burst == axi_pkg::BURST_FIXED;
     stall = 1'b0;
     // registers default values
     tagctrl_desc_d = tagctrl_desc_q;
@@ -168,15 +170,13 @@ module axi_tagctrl_w #(
       end
       SEND_W_CHANNEL: begin
         // next beat address
-        addr = axi_pkg::aligned_addr(
-          tagctrl_desc_q.a_x_addr + axi_pkg::num_bytes(
-            tagctrl_desc_q.a_x_size
-          ),
+        addr = fixed_burst ? tagctrl_desc_q.a_x_addr : axi_pkg::aligned_addr(
+          tagctrl_desc_q.a_x_addr + axi_pkg::num_bytes(tagctrl_desc_q.a_x_size),
           tagctrl_desc_q.a_x_size
         );
         // send a tag store package if this is the last beat or
         // the tag bits surpassed the data width
-        flush_tags = (tag_bit_ind == (TagFlitBits - 1) && addr[0+:$clog2(Cfg.CapSize/8)] == 0)
+        flush_tags = (!fixed_burst && tag_bit_ind == (TagFlitBits - 1) && addr[0+:$clog2(Cfg.CapSize/8)] == 0)
                      || w_chan_slv_i.last;
         // wait if any of the downstream FIFOs needed by this beat is full
         stall = w_mst_fifo_full
@@ -188,9 +188,16 @@ module axi_tagctrl_w #(
           w_mst_fifo_push = !tagctrl_desc_q.illegal_req;
           tagctrl_desc_d.a_x_addr = addr;
           load_desc = 1'b1;
-          // accumulate tag bit
-          tagc_w_data_d = tagc_w_data_q | (w_chan_slv_i.user << tag_bit_ind);
-          tagc_w_bit_en_d = tagc_w_bit_en_q | (1 << tag_bit_ind);
+          // A FIXED burst can overwrite the same tag. The last effective write wins.
+          if (fixed_burst) begin
+            if (|w_chan_slv_i.strb) begin
+              tagc_w_data_d[tag_bit_ind] = w_chan_slv_i.user[0];
+              tagc_w_bit_en_d[tag_bit_ind] = 1'b1;
+            end
+          end else begin
+            tagc_w_data_d = tagc_w_data_q | (w_chan_slv_i.user << tag_bit_ind);
+            tagc_w_bit_en_d = tagc_w_bit_en_q | (1 << tag_bit_ind);
+          end
           store_tagc_data = 1'b1;
           store_tagc_bit_en = 1'b1;
           if (flush_tags) begin
