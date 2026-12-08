@@ -631,8 +631,8 @@ module axi_tagctrl_top #(
 
   axi_burst_splitter_gran #(
       .CutReadAlloc  (1'b1),
-      .MaxSplitReadTxns  (2),
-      .MaxSplitWriteTxns (2),
+      .MaxSplitReadTxns  (1),
+      .MaxSplitWriteTxns (1),
       .MaxReadTxns   (max_trans),
       .MaxWriteTxns  (max_trans),
       .AddrWidth     (axi_addr_width),

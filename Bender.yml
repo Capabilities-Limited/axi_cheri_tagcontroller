@@ -10,7 +10,7 @@ package:
 dependencies:
   hpdcache: { git: "https://github.com/Capabilities-Limited/cv-hpdcache.git", rev: "cva6-zcheri-support" }
   axi: { git: "https://github.com/pulp-platform/axi.git", rev: "697f13ff67153a5243e347f2d1992a125018b6c2" }
-  axi_capltd: { git: "https://github.com/Capabilities-Limited/pulp_axi.git", rev: "f5fcd92059d27068deeed4771cba45679728a84e" }
+  axi_capltd: { git: "https://github.com/Capabilities-Limited/pulp_axi.git", rev: "cb202fe39fc4e2e0932f492720af453483b4b9e8" }
   common_cells: { git: "https://github.com/pulp-platform/common_cells.git", version: "1.40.0" }
   common_verification: { git: "https://github.com/pulp-platform/common_verification.git", version: "0.2.0" }
   register_interface: { git: "https://github.com/pulp-platform/register_interface.git", version: "0.3.6" }
