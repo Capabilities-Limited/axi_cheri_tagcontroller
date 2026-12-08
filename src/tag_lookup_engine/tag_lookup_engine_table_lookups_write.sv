@@ -116,6 +116,27 @@ module tag_lookup_engine_table_lookups_write #(
     end
   end
 
+  typedef logic [MAX_IN_FLIGHT-1:0] dependency_mask_t;
+  dependency_mask_t root_unsettled, root_blocked, incoming_dependencies;
+  dependency_mask_t root_dependencies_q [MAX_IN_FLIGHT];
+
+  // Record dependencies on the physical slots of older writes. A root bit
+  // settles once its read confirms the value or its required set is acknowledged.
+  // Clearing references as soon as a slot settles also prevents a later reuse
+  // of that slot from creating a dependency on a younger entry.
+  for (genvar i = 0; i < MAX_IN_FLIGHT; i++) begin : gen_root_dependencies
+    assign root_unsettled[i] = sb_q[i].allocated &&
+        !(sb_q[i].root_rd_received && (sb_q[i].root_is_one ||
+           !sb_q[i].write_is_nonzero || sb_q[i].root_wr_received));
+    assign root_blocked[i] = |(root_dependencies_q[i] & root_unsettled);
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) root_dependencies_q[i] <= '0;
+      else if (accept_req && alloc_ptr_q == SB_IDX_W'(i))
+        root_dependencies_q[i] <= incoming_dependencies;
+      else root_dependencies_q[i] <= root_dependencies_q[i] & root_unsettled;
+    end
+  end
+
   logic accept_req;
   logic last_entry;
   axi_addr_t entry_addr;
@@ -148,6 +169,14 @@ module tag_lookup_engine_table_lookups_write #(
     if (alloc_cnt_q != 0) begin
       entry_addr = ((req_i.a_x_addr >> LEAF_FLIT_SHIFT) + axi_addr_t'(alloc_cnt_q))
                    << LEAF_FLIT_SHIFT;
+    end
+
+    // Every occupied slot is older than the new allocation. Compare its
+    // 12-bit root key once here instead of comparing every pair during issue.
+    // A key alias can delay an unrelated write, while the same root bit always matches.
+    for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
+      incoming_dependencies[i] = root_unsettled[i] &&
+          12'(sb_q[i].addr >> ROOT_IDX_SHIFT) == 12'(entry_addr >> ROOT_IDX_SHIFT);
     end
 
     accept_req = !sb_q[alloc_ptr_q].allocated && req_valid_i && data_valid_i;
@@ -190,26 +219,15 @@ module tag_lookup_engine_table_lookups_write #(
 
     // root reads //
     ////////////////
-    // Send needed root read requests, oldest first. An entry waits for older entries
-    // with the same 12-bit conflict key (root_idx[11:0]) to settle their root bits.
-    // Adjacent root bits have distinct keys, including within the same cache line.
-    // A collision can delay a different root bit, but equal root bits always match.
-    // Reading an unsettled root bit could return a stale 0 and trigger a zero-line write
-    // that erases an older entry's tags.
+    // Issue the oldest ready root read. An early read of an unsettled zero
+    // could trigger a leaf zero-fill and erase an older entry's tags.
     root_rd_req_valid_o = 1'b0;
     root_rd_slot = '0;
     for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
       automatic logic [SB_IDX_W-1:0] idx = retire_ptr_q + i;
-      automatic logic root_unsettled = 1'b0;
-      for (int unsigned j = 0; j < i; j++) begin
-        automatic logic [SB_IDX_W-1:0] older = retire_ptr_q + j;
-        if (sb_r[older].allocated
-            && 12'(sb_r[older].addr >> ROOT_IDX_SHIFT) == 12'(sb_r[idx].addr >> ROOT_IDX_SHIFT)
-            && !(sb_r[older].root_rd_received && (sb_r[older].root_is_one
-                 || !sb_r[older].write_is_nonzero || sb_r[older].root_wr_received)))
-          root_unsettled = 1'b1;
-      end
-      if (sb_r[idx].allocated && !sb_r[idx].root_rd_sent && !root_unsettled) begin
+      automatic logic blocked =
+          (accept_req && idx == alloc_ptr_q) ? (|incoming_dependencies) : root_blocked[idx];
+      if (sb_r[idx].allocated && !sb_r[idx].root_rd_sent && !blocked) begin
         root_rd_req_valid_o = 1'b1;
         root_rd_slot = idx;
         break;
@@ -396,6 +414,23 @@ module tag_lookup_engine_table_lookups_write #(
     assert_leaf_flit_pow2 :
     assert (2 ** LEAF_FLIT_SHIFT == BITS_PER_LEAF_FLIT)
     else $fatal(1, "Parameter `BITS_PER_LEAF_FLIT` has to be a power of two!");
+  end
+
+  // Check the recorded dependencies against the direct age/key rule at issue.
+  always_ff @(posedge clk_i) begin : proc_assert_root_rd_order
+    if (rst_ni && root_rd_req_valid_o) begin
+      automatic logic [SB_IDX_W-1:0] idx = root_rd_req_o.a_x_id[SB_IDX_W-1:0];
+      automatic logic [SB_IDX_W-1:0] age = idx - retire_ptr_q;
+      for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
+        automatic logic [SB_IDX_W-1:0] older = retire_ptr_q + i;
+        if (i < age) begin
+          assert_root_rd_order :
+          assert (!(root_unsettled[older] &&
+              12'(sb_q[older].addr >> ROOT_IDX_SHIFT) == 12'(root_rd_req_o.a_x_addr)))
+          else $error("Root read of slot %0d overtakes unsettled slot %0d", idx, older);
+        end
+      end
+    end
   end
 
   // A leaf write must not go out while an older entry under the same root bit still has leaf
