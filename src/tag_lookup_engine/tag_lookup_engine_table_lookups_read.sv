@@ -5,7 +5,8 @@ module tag_lookup_engine_table_lookups_read #(
   parameter type axi_addr_t = logic,
   parameter int unsigned GROUPING_FACTOR = 256,
   parameter int unsigned BITS_PER_LEAF_FLIT = 4,
-  parameter int unsigned MAX_IN_FLIGHT = 4
+  parameter int unsigned MAX_IN_FLIGHT = 4,
+  parameter int unsigned ACTIVE_SLOTS = MAX_IN_FLIGHT
 ) (
   input  logic            clk_i,
   input  logic            rst_ni,
@@ -35,251 +36,247 @@ module tag_lookup_engine_table_lookups_read #(
   output axi_tagctrl_pkg::tag_lookup_engine_table_lookups_read_events_t events_o
 );
 
-  localparam int unsigned SB_IDX_W = $clog2(MAX_IN_FLIGHT);
-  localparam int unsigned ROOT_IDX_SHIFT = $clog2(GROUPING_FACTOR);
-  localparam int unsigned LEAF_FLIT_SHIFT = $clog2(BITS_PER_LEAF_FLIT);
-  localparam int unsigned ROOT_DATA_W = $bits(root_resp_i.data);
-  localparam int unsigned ROOT_DATA_IDX_W = (ROOT_DATA_W > 1) ? $clog2(ROOT_DATA_W) : 1;
+  localparam int unsigned SlotWidth = cf_math_pkg::idx_width(ACTIVE_SLOTS);
+  localparam int unsigned ResultWidth = $clog2(MAX_IN_FLIGHT);
+  localparam int unsigned RootShift = $clog2(GROUPING_FACTOR);
+  localparam int unsigned LeafShift = $clog2(BITS_PER_LEAF_FLIT);
+  localparam int unsigned RootBitWidth = cf_math_pkg::idx_width($bits(root_resp_i.data));
+  typedef logic [SlotWidth-1:0] slot_t;
+  typedef logic [ResultWidth-1:0] result_idx_t;
 
-  function automatic tag_req_t lookup_req(logic [SB_IDX_W-1:0] slot, axi_addr_t addr);
+  typedef struct packed {
+    logic allocated, root_sent, leaf_sent, root_received, leaf_received, retried;
+    logic has_leaf;
+    axi_pkg::resp_t root_resp;
+    logic root_hit, root_last, root_aborted;
+    leaf_read_resp_t leaf_status;
+    axi_addr_t addr;
+    result_idx_t result_idx;
+  } work_t;
+
+  typedef struct packed {
+    leaf_read_resp_t resp;
+    logic root_zero;
+  } result_t;
+
+  work_t [ACTIVE_SLOTS-1:0] work_q, work_d, work_issue;
+  result_t [MAX_IN_FLIGHT-1:0] result_q;
+  logic [MAX_IN_FLIGHT-1:0] reserved_q, complete_q;
+  logic [$bits(req_i.a_x_id)-1:0] result_id_q [MAX_IN_FLIGHT];
+  result_idx_t head_q, tail_q, completion_idx;
+  axi_pkg::len_t flit_q;
+  slot_t free_slot, root_slot, leaf_slot, completion_slot;
+  slot_t held_root_q, held_leaf_q;
+  logic root_hold_q, leaf_hold_q, held_spec_q, held_retry_q;
+  logic free_valid, root_selected, leaf_selected, leaf_retry;
+  logic allocate, retire, completion_valid, forward_completion;
+  logic last_flit;
+  axi_addr_t entry_addr;
+  result_t completion, head_result;
+
+  function automatic tag_req_t lookup_req(slot_t slot, axi_addr_t addr);
     tag_req_t req = '0;
-    req.a_x_id[SB_IDX_W-1:0] = slot;
+    req.a_x_id[SlotWidth-1:0] = slot;
     req.a_x_addr = addr;
     req.x_last = 1'b1;
     return req;
   endfunction
 
-  // Each lookup needs one bit from the root flit and the metadata for an all-zero response.
-  typedef struct packed {
-    logic has_leaf;
-    axi_pkg::resp_t resp;
-    logic last;
-    logic aborted;
-    logic hit;
-  } root_result_t;
+  function automatic logic needs_retry(work_t w);
+    return w.root_received && w.has_leaf && w.leaf_received &&
+           !w.leaf_status.hit && !w.retried;
+  endfunction
 
-  // Scoreboard for tag read requests
-  typedef struct packed {
-    logic allocated;
-    logic root_sent;
-    logic leaf_sent;
-    logic root_received;
-    logic leaf_received;
-    root_result_t root_resp;
-    leaf_read_resp_t leaf_resp;
-    axi_addr_t addr;
-    logic [$bits(req_i.a_x_id)-1:0] og_id;
-    logic leaf_retry_sent;
-  } sb_entry_t;
+  function automatic logic finished(work_t w);
+    return w.allocated && w.root_received && !needs_retry(w) &&
+           (w.leaf_received || (!w.has_leaf && !w.leaf_sent));
+  endfunction
 
-  sb_entry_t [MAX_IN_FLIGHT-1:0] sb_q, sb_d;
-  logic [SB_IDX_W-1:0] alloc_ptr_q, alloc_ptr_d;
-  logic [SB_IDX_W-1:0] retire_ptr_q, retire_ptr_d;
-  axi_pkg::len_t alloc_cnt_q, alloc_cnt_d; // entries allocated to current request
+  assign last_flit = flit_q == req_i.extra_flits;
+  assign entry_addr = flit_q == 0 ? req_i.a_x_addr :
+      ((req_i.a_x_addr >> LeafShift) + axi_addr_t'(flit_q)) << LeafShift;
+  assign allocate = req_valid_i && free_valid && !reserved_q[tail_q];
+  assign req_ready_o = free_valid && !reserved_q[tail_q] && last_flit;
+  assign root_resp_ready_o = 1'b1;
+  assign leaf_resp_ready_o = 1'b1;
 
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) begin
-      sb_q <= '0;
-      alloc_ptr_q <= '0;
-      retire_ptr_q <= '0;
-      alloc_cnt_q <= '0;
-    end else begin
-      sb_q <= sb_d;
-      alloc_ptr_q <= alloc_ptr_d;
-      retire_ptr_q <= retire_ptr_d;
-      alloc_cnt_q <= alloc_cnt_d;
-    end
-  end
-
-  // Service tag read requests
+  // Reserve an in-order result position before sending either cache request.
+  // A tagged flit can complete out of order and release its work slot.
   always_comb begin
-
-    // local helper variables
-    automatic sb_entry_t sb_alloc;
-    automatic axi_addr_t entry_addr;
-    automatic logic slot_free;
-    automatic logic last_entry;
-    automatic sb_entry_t [MAX_IN_FLIGHT-1:0] sb_r = sb_q;
-    automatic logic root_has_leaf;
-    automatic logic retry_needed;
-
-    // Default register assignments
-    alloc_ptr_d = alloc_ptr_q;
-    retire_ptr_d = retire_ptr_q;
-    alloc_cnt_d = alloc_cnt_q;
-
-    // Score board entry allocation //
-    // first entry looks up requested address, following ones start of each next flit
-    last_entry = alloc_cnt_q == req_i.extra_flits;
-    entry_addr = req_i.a_x_addr;
-    if (alloc_cnt_q != 0) begin
-      entry_addr = ((req_i.a_x_addr >> LEAF_FLIT_SHIFT) + axi_addr_t'(alloc_cnt_q))
-                   << LEAF_FLIT_SHIFT;
-    end
-    slot_free = !sb_q[alloc_ptr_q].allocated;
-    req_ready_o = slot_free && last_entry;
-    events_o.alloc = 1'b0;
-    if (req_valid_i && slot_free) begin
-      sb_alloc = '0;
-      sb_alloc.allocated = 1'b1;
-      sb_alloc.root_sent = 1'b0;
-      sb_alloc.leaf_sent = 1'b0;
-      sb_alloc.root_received = 1'b0;
-      sb_alloc.leaf_received = 1'b0;
-      sb_alloc.addr = entry_addr;
-      sb_alloc.og_id = req_i.a_x_id;
-      sb_alloc.leaf_retry_sent = 1'b0;
-      alloc_ptr_d = alloc_ptr_q + 1;
-      alloc_cnt_d = last_entry ? '0 : alloc_cnt_q + 1;
-      sb_r[alloc_ptr_q] = sb_alloc;
-      events_o.alloc = 1'b1;
-    end
-    sb_d = sb_r;
-
-    // root requests handling //
-    // don't send any root requests ...
-    root_req_valid_o = 1'b0;
-    root_req_o = '0;
-    for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
-      // keep idx stable by starting search from retire pointer
-      // (in case of alloc wrap around, starting from 0 risks changing selected req)
-      automatic logic [SB_IDX_W-1:0] idx = retire_ptr_q + i;
-      // ... until we find an allocated entry without the root request sent
-      if (sb_r[idx].allocated && !sb_r[idx].root_sent) begin
-        root_req_valid_o = 1'b1;
-        root_req_o = lookup_req(idx, sb_r[idx].addr >> ROOT_IDX_SHIFT);
-        if (root_req_ready_i) sb_d[idx].root_sent = 1'b1;
-        break; // maximum 1 request per cycle
-      end
-    end
-
-    // leaf requests handling //
-    leaf_req_valid_o = 1'b0;
-    leaf_req_o = '0;
-    leaf_req_speculative_o = 1'b0;
-    // Prioritise leaf miss over speculative leaf lookups. (If an earlier speculative lookup missed
-    // and the root says a leaf exists, re-issue the same lookup as a non-speculative retry)
-    for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
-      automatic logic [SB_IDX_W-1:0] idx = retire_ptr_q + i;
-      root_has_leaf = sb_r[idx].root_received &&
-                      sb_r[idx].root_resp.has_leaf;
-      retry_needed = sb_r[idx].allocated && root_has_leaf && sb_r[idx].leaf_received &&
-                     !sb_r[idx].leaf_resp.hit && !sb_r[idx].leaf_retry_sent;
-      if (retry_needed) begin
-        leaf_req_valid_o = 1'b1;
-        leaf_req_o = lookup_req(idx, sb_r[idx].addr);
-        if (leaf_req_ready_i) begin
-          sb_d[idx].leaf_retry_sent = 1'b1;
-          sb_d[idx].leaf_received = 1'b0;
-        end
+    free_slot = '0;
+    free_valid = 1'b0;
+    for (int i = 0; i < ACTIVE_SLOTS; i++) begin
+      if (!work_q[i].allocated) begin
+        free_slot = slot_t'(i);
+        free_valid = 1'b1;
         break;
       end
     end
+  end
 
-    // if no retry was needed (leaf_req_valid_o wasn't set yet)
-    // If the root result is not known yet, issue a speculative leaf request. If the root result
-    // arrives first, suppress the leaf access when no leaf exists, otherwise issue a single
-    // non-speculative leaf request.
-    if (!leaf_req_valid_o) begin
-      for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
-        automatic logic [SB_IDX_W-1:0] idx = retire_ptr_q + i;
-        if (sb_r[idx].allocated && !sb_r[idx].leaf_sent) begin
-          root_has_leaf = sb_r[idx].root_received &&
-                          sb_r[idx].root_resp.has_leaf;
-          if (!sb_r[idx].root_received || root_has_leaf) begin
-            leaf_req_valid_o = 1'b1;
-            leaf_req_o = lookup_req(idx, sb_r[idx].addr);
-            leaf_req_speculative_o = !sb_r[idx].root_received;
-            if (leaf_req_ready_i) sb_d[idx].leaf_sent = 1'b1;
-            break;
-          end
-        end
-      end
+  always_comb begin
+    work_issue = work_q;
+    if (allocate) begin
+      work_issue[free_slot] = '0;
+      work_issue[free_slot].allocated = 1'b1;
+      work_issue[free_slot].addr = entry_addr;
+      work_issue[free_slot].result_idx = tail_q;
     end
 
-    // root responses handling //
-    // always accept and simply update the pointed scoreboard entry
-    root_resp_ready_o = 1'b1;
+    root_slot = held_root_q;
+    root_selected = root_hold_q;
+    leaf_slot = held_leaf_q;
+    leaf_selected = leaf_hold_q;
+    leaf_retry = leaf_hold_q && held_retry_q;
+    leaf_req_speculative_o = leaf_hold_q && held_spec_q;
+    for (int i = 0; i < ACTIVE_SLOTS; i++) begin
+      if (!root_selected && work_issue[i].allocated && !work_issue[i].root_sent) begin
+        root_slot = slot_t'(i);
+        root_selected = 1'b1;
+      end
+      if (!leaf_selected && work_issue[i].allocated && needs_retry(work_issue[i])) begin
+        leaf_slot = slot_t'(i);
+        leaf_selected = 1'b1;
+        leaf_retry = 1'b1;
+      end
+    end
+    for (int i = 0; i < ACTIVE_SLOTS; i++) begin
+      if (!leaf_selected && work_issue[i].allocated && !work_issue[i].leaf_sent &&
+          (!work_issue[i].root_received || work_issue[i].has_leaf)) begin
+        leaf_slot = slot_t'(i);
+        leaf_selected = 1'b1;
+        leaf_req_speculative_o = !work_issue[i].root_received;
+      end
+    end
+    root_req_valid_o = root_selected;
+    root_req_o = lookup_req(root_slot, work_issue[root_slot].addr >> RootShift);
+    leaf_req_valid_o = leaf_selected;
+    leaf_req_o = lookup_req(leaf_slot, work_issue[leaf_slot].addr);
+  end
+
+  always_comb begin
+    completion_valid = 1'b0;
+    completion_slot = '0;
+    for (int i = 0; i < ACTIVE_SLOTS; i++) begin
+      // Prefer a completion that the consumer can take this cycle.
+      if (finished(work_q[i]) &&
+          !(leaf_hold_q && held_leaf_q == slot_t'(i)) &&
+          (!completion_valid || work_q[i].result_idx == head_q)) begin
+        completion_slot = slot_t'(i);
+        completion_valid = 1'b1;
+      end
+    end
+    completion_idx = work_q[completion_slot].result_idx;
+    completion.root_zero = !work_q[completion_slot].has_leaf;
+    completion.resp = work_q[completion_slot].leaf_status;
+    if (completion.root_zero) begin
+      completion.resp = '0;
+      completion.resp.resp = work_q[completion_slot].root_resp;
+      completion.resp.hit = work_q[completion_slot].root_hit;
+      completion.resp.last = work_q[completion_slot].root_last;
+      completion.resp.aborted = work_q[completion_slot].root_aborted;
+    end
+    completion.resp.id = result_id_q[completion_idx];
+  end
+
+  always_comb begin
+    work_d = work_issue;
+    if (root_selected && root_req_ready_i) work_d[root_slot].root_sent = 1'b1;
+    if (leaf_selected && leaf_req_ready_i) begin
+      work_d[leaf_slot].leaf_sent = 1'b1;
+      if (leaf_retry) begin
+        work_d[leaf_slot].retried = 1'b1;
+        work_d[leaf_slot].leaf_received = 1'b0;
+      end
+    end
     if (root_resp_valid_i) begin
-      automatic logic [SB_IDX_W-1:0] r_idx = root_resp_i.id[SB_IDX_W-1:0];
-      automatic logic [ROOT_DATA_IDX_W-1:0] bit_idx =
-          ROOT_DATA_IDX_W'(sb_r[r_idx].addr >> ROOT_IDX_SHIFT);
-      sb_d[r_idx].root_received = 1'b1;
-      sb_d[r_idx].root_resp = '{
-          has_leaf: root_resp_i.data[(ROOT_DATA_W > 1) ? bit_idx : '0],
-          resp: root_resp_i.resp,
-          last: root_resp_i.last,
-          aborted: root_resp_i.aborted,
-          hit: root_resp_i.hit
-      };
+      automatic slot_t idx = slot_t'(root_resp_i.id);
+      automatic logic [RootBitWidth-1:0] bit_idx = RootBitWidth'(work_issue[idx].addr >> RootShift);
+      work_d[idx].root_received = 1'b1;
+      work_d[idx].has_leaf = root_resp_i.data[$bits(root_resp_i.data) > 1 ? bit_idx : '0];
+      work_d[idx].root_resp = root_resp_i.resp;
+      work_d[idx].root_hit = root_resp_i.hit;
+      work_d[idx].root_last = root_resp_i.last;
+      work_d[idx].root_aborted = root_resp_i.aborted;
     end
-
-    // leaf responses handling //
-    leaf_resp_ready_o = 1'b1;
     if (leaf_resp_valid_i) begin
-      automatic logic [SB_IDX_W-1:0] l_idx = leaf_resp_i.id[SB_IDX_W-1:0];
-      sb_d[l_idx].leaf_received = 1'b1;
-      sb_d[l_idx].leaf_resp = leaf_resp_i;
+      automatic slot_t idx = slot_t'(leaf_resp_i.id);
+      work_d[idx].leaf_received = 1'b1;
+      work_d[idx].leaf_status = leaf_resp_i;
     end
+    if (completion_valid) work_d[completion_slot].allocated = 1'b0;
+  end
 
-    // retire scoreboard entry //
-    resp_valid_o = 1'b0; // don't send any response until ...
-    resp_o = '0;
-    events_o.retire_wait = 1'b0;
-    events_o.retire_wait_root = 1'b0;
-    events_o.retire_wait_leaf = 1'b0;
-    events_o.retire_tags_zero = 1'b0;
-    events_o.retire_root_zero = 1'b0;
-    if (sb_r[retire_ptr_q].allocated) begin
-      if (sb_r[retire_ptr_q].root_received) begin
-        root_has_leaf = sb_r[retire_ptr_q].root_resp.has_leaf;
-        if ((!root_has_leaf && !sb_r[retire_ptr_q].leaf_sent) || sb_r[retire_ptr_q].leaf_received) begin
-          retry_needed = root_has_leaf && !sb_r[retire_ptr_q].leaf_resp.hit &&
-                         !sb_r[retire_ptr_q].leaf_retry_sent;
+  assign forward_completion = completion_valid && completion_idx == head_q;
+  assign head_result = forward_completion ? completion : result_q[head_q];
+  assign resp_valid_o = complete_q[head_q] || forward_completion;
+  assign resp_o = head_result.resp;
+  assign retire = resp_valid_o && resp_ready_i;
 
-          if (!retry_needed) begin
-            if (!root_has_leaf) begin
-              // no leaf: all tags are zero (resp_o initialised to '0)
-              resp_o.resp = sb_r[retire_ptr_q].root_resp.resp;
-              resp_o.last = sb_r[retire_ptr_q].root_resp.last;
-              resp_o.aborted = sb_r[retire_ptr_q].root_resp.aborted;
-              resp_o.hit = sb_r[retire_ptr_q].root_resp.hit;
-            end else resp_o = sb_r[retire_ptr_q].leaf_resp;
-            resp_o.id = sb_r[retire_ptr_q].og_id; // overwrite id with original request id
-            resp_valid_o = 1'b1; // send response
-          end
-        end
-
-        if (resp_ready_i && resp_valid_o) begin // when the response is consumed ...
-          sb_d[retire_ptr_q].allocated = 1'b0; // deallocate scoreboard entry
-          retire_ptr_d = retire_ptr_q + 1; // bump retire slot
-          events_o.retire_tags_zero = resp_o.data == '0;
-          events_o.retire_root_zero = !root_has_leaf;
-        end else begin
-          events_o.retire_wait = 1'b1;
-          events_o.retire_wait_root = 1'b0; // root received
-          events_o.retire_wait_leaf = root_has_leaf ? !sb_r[retire_ptr_q].leaf_received : 1'b0;
-        end
-      end else begin // root still not received, blocked waiting for everything
-        events_o.retire_wait = 1'b1;
-        events_o.retire_wait_root = 1'b1;
-        events_o.retire_wait_leaf = 1'b1;
+  always_comb begin
+    events_o = '0;
+    events_o.alloc = allocate;
+    events_o.retire_wait = reserved_q[head_q] && !retire;
+    for (int i = 0; i < ACTIVE_SLOTS; i++) begin
+      if (work_q[i].allocated && work_q[i].result_idx == head_q && !retire) begin
+        events_o.retire_wait_root = !work_q[i].root_received;
+        events_o.retire_wait_leaf = !work_q[i].root_received ||
+                                     (work_q[i].has_leaf && !work_q[i].leaf_received);
       end
     end
+    events_o.retire_tags_zero = retire && resp_o.data == '0;
+    events_o.retire_root_zero = retire && head_result.root_zero;
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      work_q <= '0;
+      reserved_q <= '0;
+      complete_q <= '0;
+      head_q <= '0;
+      tail_q <= '0;
+      flit_q <= '0;
+      root_hold_q <= 1'b0;
+      leaf_hold_q <= 1'b0;
+      held_root_q <= '0;
+      held_leaf_q <= '0;
+      held_spec_q <= 1'b0;
+      held_retry_q <= 1'b0;
+    end else begin
+      work_q <= work_d;
+      root_hold_q <= root_selected && !root_req_ready_i;
+      leaf_hold_q <= leaf_selected && !leaf_req_ready_i;
+      held_root_q <= root_slot;
+      held_leaf_q <= leaf_slot;
+      held_spec_q <= leaf_req_speculative_o;
+      held_retry_q <= leaf_retry;
+
+      if (allocate) begin
+        reserved_q[tail_q] <= 1'b1;
+        tail_q <= tail_q + 1'b1;
+        flit_q <= last_flit ? '0 : flit_q + 1'b1;
+      end
+      if (completion_valid) complete_q[completion_idx] <= 1'b1;
+      if (retire) begin
+        reserved_q[head_q] <= 1'b0;
+        complete_q[head_q] <= 1'b0;
+        head_q <= head_q + 1'b1;
+      end
+    end
+  end
+
+  // Flags guard the payload arrays, so they need no reset.
+  always_ff @(posedge clk_i) begin
+    if (allocate) result_id_q[tail_q] <= req_i.a_x_id;
+    if (completion_valid) result_q[completion_idx] <= completion;
   end
 
   // pragma translate_off
-  initial begin : proc_assert_params
-    assert_max_in_flight_pow2 :
-    assert (MAX_IN_FLIGHT >= 2 && 2 ** SB_IDX_W == MAX_IN_FLIGHT)
-    else $fatal(1, "Parameter `MAX_IN_FLIGHT` has to be a power of two >= 2!");
-    assert_sb_idx_fits_id :
-    assert (SB_IDX_W <= $bits(req_i.a_x_id))
-    else $fatal(1, "Scoreboard index does not fit in the tag request ID field!");
-    assert_leaf_flit_pow2 :
-    assert (2 ** LEAF_FLIT_SHIFT == BITS_PER_LEAF_FLIT)
-    else $fatal(1, "Parameter `BITS_PER_LEAF_FLIT` has to be a power of two!");
+  initial begin
+    assert (2 ** ResultWidth == MAX_IN_FLIGHT && MAX_IN_FLIGHT >= 2);
+    assert (ACTIVE_SLOTS >= 1);
+    assert (SlotWidth <= $bits(req_i.a_x_id));
+    assert (2 ** LeafShift == BITS_PER_LEAF_FLIT);
   end
   // pragma translate_on
-
 endmodule

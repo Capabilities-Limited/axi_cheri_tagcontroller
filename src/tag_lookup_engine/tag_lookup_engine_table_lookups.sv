@@ -11,6 +11,7 @@ module tag_lookup_engine_table_lookups #(
   parameter int unsigned BITS_PER_ROOT_FLIT = 4,
   parameter int unsigned BITS_PER_LEAF_FLIT = 4,
   parameter int unsigned READ_MAX_IN_FLIGHT = 4,
+  parameter int unsigned READ_ACTIVE_SLOTS = READ_MAX_IN_FLIGHT,
   parameter int unsigned WRITE_MAX_IN_FLIGHT = 4
 ) (
   input logic clk_i,
@@ -165,7 +166,8 @@ module tag_lookup_engine_table_lookups #(
     .axi_addr_t(axi_addr_t),
     .GROUPING_FACTOR(GROUPING_FACTOR),
     .BITS_PER_LEAF_FLIT(BITS_PER_LEAF_FLIT),
-    .MAX_IN_FLIGHT(READ_MAX_IN_FLIGHT)
+    .MAX_IN_FLIGHT(READ_MAX_IN_FLIGHT),
+    .ACTIVE_SLOTS(READ_ACTIVE_SLOTS)
   ) i_tag_lookup_engine_table_lookups_read (
     .clk_i,
     .rst_ni,

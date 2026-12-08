@@ -117,6 +117,7 @@ module axi_tagctrl_top #(
   // cover every transaction but the one being served by axi_tagctrl_r: max_trans - 1,
   // as a power of two (the scoreboard pointers wrap naturally).
   localparam int unsigned TagLookupsInFlight = 2 ** $clog2(max_trans - 1);
+  localparam int unsigned ActiveReadLookups = (max_trans / 4 > 4) ? max_trans / 4 : 4;
 
   localparam axi_tagctrl_pkg::tagctrl_cfg_t Cfg = axi_tagctrl_pkg::tagctrl_cfg_t
 '{
@@ -279,6 +280,7 @@ module axi_tagctrl_top #(
     .LEAF_CACHE_WAYS(leaf_cache_ways),
     .LEAF_CACHE_BYTE_SIZE(leaf_cache_byte_size),
     .READ_MAX_IN_FLIGHT(TagLookupsInFlight),
+    .READ_ACTIVE_SLOTS(ActiveReadLookups),
     .WRITE_MAX_IN_FLIGHT(TagLookupsInFlight)
   ) i_tag_lookup_engine (
     .clk_i(clk_i),
