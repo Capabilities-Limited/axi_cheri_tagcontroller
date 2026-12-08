@@ -119,12 +119,8 @@ module tag_lookup_engine_table_lookups_write #(
   logic accept_req;
   logic last_entry;
   axi_addr_t entry_addr;
-  logic root_wr_rd_ready, root_wr_needed;
-  logic leaf_wr_rd_ready, leaf_wr_needed;
-  axi_addr_t leaf_wr_line_addr;
-  logic [FLIT_CNT_W-1:0] leaf_wr_current_req_flit;
-  logic [FLIT_CNT_W-1:0] leaf_wr_current_data_flit;
-  logic [FLIT_CNT_W-1:0] leaf_wr_target_flit;
+  logic [SB_IDX_W-1:0] root_rd_slot, root_wr_slot, leaf_wr_slot;
+  logic root_wr_selected, leaf_wr_selected;
   sb_entry_t curr_sb;
   logic root_rd_done;
   logic root_wr_done;
@@ -201,7 +197,7 @@ module tag_lookup_engine_table_lookups_write #(
     // Reading an unsettled root bit could return a stale 0 and trigger a zero-line write
     // that erases an older entry's tags.
     root_rd_req_valid_o = 1'b0;
-    root_rd_req_o = '0;
+    root_rd_slot = '0;
     for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
       automatic logic [SB_IDX_W-1:0] idx = retire_ptr_q + i;
       automatic logic root_unsettled = 1'b0;
@@ -215,10 +211,14 @@ module tag_lookup_engine_table_lookups_write #(
       end
       if (sb_r[idx].allocated && !sb_r[idx].root_rd_sent && !root_unsettled) begin
         root_rd_req_valid_o = 1'b1;
-        root_rd_req_o = lookup_req(idx, sb_r[idx].addr >> ROOT_IDX_SHIFT);
-        if (root_rd_req_ready_i) sb_d[idx].root_rd_sent = 1'b1;
+        root_rd_slot = idx;
         break;
       end
+    end
+    root_rd_req_o = '0;
+    if (root_rd_req_valid_o) begin
+      root_rd_req_o = lookup_req(root_rd_slot, sb_r[root_rd_slot].addr >> ROOT_IDX_SHIFT);
+      if (root_rd_req_ready_i) sb_d[root_rd_slot].root_rd_sent = 1'b1;
     end
     // collect root read responses
     root_rd_resp_ready_o = 1'b1;
@@ -245,39 +245,38 @@ module tag_lookup_engine_table_lookups_write #(
 
     // root writes //
     /////////////////
-    // send needed root write requests
+    // Choose the oldest root write still sending either channel. Decode the
+    // selected bit once, after arbitration, and use it for both data and mask.
+    root_wr_selected = 1'b0;
+    root_wr_slot = '0;
+    for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
+      automatic logic [SB_IDX_W-1:0] idx = retire_ptr_q + i;
+      if (sb_r[idx].allocated && sb_r[idx].root_rd_received &&
+          sb_r[idx].write_is_nonzero && !sb_r[idx].root_is_one &&
+          (!sb_r[idx].root_wr_sent || !sb_r[idx].root_wr_data_sent)) begin
+        root_wr_selected = 1'b1;
+        root_wr_slot = idx;
+        break;
+      end
+    end
     root_req_valid_o = 1'b0;
     root_req_o = '0;
     root_data_valid_o = 1'b0;
     root_data_o = '0;
-
-    for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
-      automatic logic root_wr_sent, root_wr_data_sent;
-      automatic logic [SB_IDX_W-1:0] req_idx = retire_ptr_q + i;
-      automatic logic [ROOT_BIT_IDX_W-1:0] bit_idx = ROOT_BIT_IDX_W'(sb_r[req_idx].addr >> ROOT_IDX_SHIFT);
-      //root_wr_rd_ready = sb_r[req_idx].write_is_nonzero || root_rd_received[req_idx];
-      //root_wr_rd_ready = root_rd_received[req_idx];
-      root_wr_rd_ready = sb_r[req_idx].root_rd_received;
-      //root_wr_needed = sb_r[req_idx].write_is_nonzero && !root_is_one[req_idx];
-      root_wr_needed = sb_r[req_idx].write_is_nonzero && !sb_r[req_idx].root_is_one;
-      root_wr_sent = sb_r[req_idx].root_wr_sent;
-      root_wr_data_sent = sb_r[req_idx].root_wr_data_sent;
-
-      if (sb_r[req_idx].allocated && root_wr_rd_ready && root_wr_needed) begin
-        if (!root_wr_sent) begin
-          root_req_valid_o = 1'b1;
-          root_req_o = lookup_req(req_idx, sb_r[req_idx].addr >> ROOT_IDX_SHIFT);
-          if (root_req_ready_i) root_wr_sent = 1'b1;
-        end
-        if (!root_wr_data_sent) begin
-          root_data_valid_o = 1'b1;
-          root_data_o.data = ROOT_DATA_W'('b1) << bit_idx;
-          root_data_o.bit_en = ROOT_DATA_W'('b1) << bit_idx;
-          if (root_data_ready_i) root_wr_data_sent = 1'b1;
-        end
-        sb_d[req_idx].root_wr_sent = root_wr_sent;
-        sb_d[req_idx].root_wr_data_sent = root_wr_data_sent;
-        if (!sb_r[req_idx].root_wr_sent || !sb_r[req_idx].root_wr_data_sent) break;
+    if (root_wr_selected) begin
+      automatic sb_entry_t entry = sb_r[root_wr_slot];
+      automatic axi_addr_t root_addr = entry.addr >> ROOT_IDX_SHIFT;
+      automatic logic [ROOT_BIT_IDX_W-1:0] bit_idx = ROOT_BIT_IDX_W'(root_addr);
+      if (!entry.root_wr_sent) begin
+        root_req_valid_o = 1'b1;
+        root_req_o = lookup_req(root_wr_slot, root_addr);
+        if (root_req_ready_i) sb_d[root_wr_slot].root_wr_sent = 1'b1;
+      end
+      if (!entry.root_wr_data_sent) begin
+        root_data_valid_o = 1'b1;
+        root_data_o.data = ROOT_DATA_W'(1) << bit_idx;
+        root_data_o.bit_en = root_data_o.data;
+        if (root_data_ready_i) sb_d[root_wr_slot].root_wr_data_sent = 1'b1;
       end
     end
     // collect root write responses
@@ -287,77 +286,56 @@ module tag_lookup_engine_table_lookups_write #(
       sb_d[resp_idx].root_wr_received = 1'b1;
     end
 
-    // leaf writes //
-    /////////////////
-    leaf_req_valid_o = 1'b0;
-    leaf_req_o = 'b0;
-    leaf_data_valid_o = 1'b0;
-    leaf_data_o = 'b0;
-
+    // Keep selecting the oldest entry that needs leaf writes until it retires,
+    // including while awaiting its acknowledgments. A younger write cannot put
+    // tags into a line behind an older write that might still be zero-filling it.
+    leaf_wr_selected = 1'b0;
+    leaf_wr_slot = '0;
     for (int unsigned i = 0; i < MAX_IN_FLIGHT; i++) begin
-      automatic logic [SB_IDX_W-1:0] req_idx = retire_ptr_q + i;
-      //leaf_wr_rd_ready = sb_r[req_idx].write_is_nonzero || root_rd_received[req_idx];
-      leaf_wr_rd_ready = sb_r[req_idx].write_is_nonzero || sb_r[req_idx].root_rd_received;
-      //leaf_wr_needed = sb_r[req_idx].write_is_nonzero || root_is_one[req_idx];
-      leaf_wr_needed = sb_r[req_idx].write_is_nonzero || sb_r[req_idx].root_is_one;
-
-      // is the current entry qualifying as needing leaf writes
-      //if (sb_r[req_idx].allocated && leaf_wr_rd_ready && leaf_wr_needed && root_rd_received[req_idx]) begin
-      if (sb_r[req_idx].allocated && leaf_wr_rd_ready && leaf_wr_needed && sb_r[req_idx].root_rd_received) begin
-        // More flits to go? otherwise, continue to next entry
-        leaf_wr_line_addr = sb_r[req_idx].addr & ~((axi_addr_t'(1) << ROOT_IDX_SHIFT) - 1);
-        if (!sb_r[req_idx].leaf_wr_sent || !sb_r[req_idx].leaf_wr_data_sent) begin
-          // request
-          leaf_wr_current_req_flit = sb_r[req_idx].leaf_wr_req_flit_cnt;
-          if (!sb_r[req_idx].leaf_wr_sent) begin
-            //if (leaf_wr_synth_zero_line[req_idx]) begin
-            if (sb_r[req_idx].leaf_wr_synth_zero_line) begin
-              leaf_req_o = lookup_req(req_idx, leaf_wr_line_addr +
-                                      (axi_addr_t'(leaf_wr_current_req_flit) << LEAF_FLIT_SHIFT));
-            end else begin
-              leaf_req_o = lookup_req(req_idx, sb_r[req_idx].addr);
-            end
-            leaf_req_valid_o = 1'b1;
-            // send the req
-            if (leaf_req_ready_i) begin
-              sb_d[req_idx].leaf_wr_req_flit_cnt = sb_r[req_idx].leaf_wr_req_flit_cnt + 1;
-              // was it the last flit?
-              //if (!leaf_wr_synth_zero_line[req_idx] || sb_r[req_idx].leaf_wr_req_flit_cnt == LEAF_FLITS - 1) begin
-              if (!sb_r[req_idx].leaf_wr_synth_zero_line || sb_r[req_idx].leaf_wr_req_flit_cnt == LEAF_FLITS - 1) begin
-                sb_d[req_idx].leaf_wr_sent = 1'b1;
-              end
-            end
-          end
-          // data
-          leaf_wr_current_data_flit = sb_r[req_idx].leaf_wr_data_flit_cnt;
-          if (!sb_r[req_idx].leaf_wr_data_sent) begin
-            leaf_wr_target_flit = (LEAF_FLITS > 1) ? sb_r[req_idx].addr[LEAF_FLIT_SHIFT +: FLIT_CNT_W] : '0;
-
-            leaf_data_o.data = sb_r[req_idx].data.data;
-            leaf_data_o.bit_en = sb_r[req_idx].data.bit_en;
-            // if root was 0, need 0 leaf line synthesis, so 0 flits for the flits that aren't the one pointed at,
-            // and write all bits from the pointed flit (0-ing the untouched capabilies as well)
-            if (sb_r[req_idx].write_is_nonzero && !sb_r[req_idx].root_is_one) begin
-              leaf_data_o.data = (leaf_wr_current_data_flit == leaf_wr_target_flit) ? sb_r[req_idx].data.data & sb_r[req_idx].data.bit_en
-                                                                                    : '0;
-              leaf_data_o.bit_en = '1;
-            end
-            leaf_data_valid_o = 1'b1;
-            // send the data
-            if (leaf_data_ready_i) begin
-              sb_d[req_idx].leaf_wr_data_flit_cnt = sb_r[req_idx].leaf_wr_data_flit_cnt + 1;
-              // was it the last flit?
-              //if (!leaf_wr_synth_zero_line[req_idx] || sb_r[req_idx].leaf_wr_data_flit_cnt == LEAF_FLITS - 1) begin
-              if (!sb_r[req_idx].leaf_wr_synth_zero_line || sb_r[req_idx].leaf_wr_data_flit_cnt == LEAF_FLITS - 1) begin
-                sb_d[req_idx].leaf_wr_data_sent = 1'b1;
-              end
-            end
-          end
-        end
-        // Stop at the oldest entry with leaf writes until it retires, so leaf writes land in
-        // entry order. The root read wait above relies on it: an entry released by an older
-        // entry's root write must not write its flit before the older entry's zero line.
+      automatic logic [SB_IDX_W-1:0] idx = retire_ptr_q + i;
+      if (sb_r[idx].allocated && sb_r[idx].root_rd_received &&
+          (sb_r[idx].write_is_nonzero || sb_r[idx].root_is_one)) begin
+        leaf_wr_selected = 1'b1;
+        leaf_wr_slot = idx;
         break;
+      end
+    end
+
+    // Generate the address and data only for the selected slot. The request
+    // and data channels advance independently during a synthesized zero line.
+    leaf_req_valid_o = 1'b0;
+    leaf_req_o = '0;
+    leaf_data_valid_o = 1'b0;
+    leaf_data_o = '0;
+    if (leaf_wr_selected) begin
+      automatic sb_entry_t entry = sb_r[leaf_wr_slot];
+      automatic axi_addr_t line_addr = (entry.addr >> ROOT_IDX_SHIFT) << ROOT_IDX_SHIFT;
+      automatic logic [FLIT_CNT_W-1:0] target_flit =
+          (LEAF_FLITS > 1) ? entry.addr[LEAF_FLIT_SHIFT +: FLIT_CNT_W] : '0;
+      if (!entry.leaf_wr_sent) begin
+        leaf_req_valid_o = 1'b1;
+        leaf_req_o = lookup_req(leaf_wr_slot, entry.leaf_wr_synth_zero_line ?
+            line_addr + (axi_addr_t'(entry.leaf_wr_req_flit_cnt) << LEAF_FLIT_SHIFT) :
+            entry.addr);
+        if (leaf_req_ready_i) begin
+          sb_d[leaf_wr_slot].leaf_wr_req_flit_cnt = entry.leaf_wr_req_flit_cnt + 1;
+          if (!entry.leaf_wr_synth_zero_line || entry.leaf_wr_req_flit_cnt == LEAF_FLITS - 1)
+            sb_d[leaf_wr_slot].leaf_wr_sent = 1'b1;
+        end
+      end
+      if (!entry.leaf_wr_data_sent) begin
+        leaf_data_valid_o = 1'b1;
+        leaf_data_o = entry.data;
+        if (entry.leaf_wr_synth_zero_line) begin
+          leaf_data_o.data = (entry.leaf_wr_data_flit_cnt == target_flit) ?
+                            (entry.data.data & entry.data.bit_en) : '0;
+          leaf_data_o.bit_en = '1;
+        end
+        if (leaf_data_ready_i) begin
+          sb_d[leaf_wr_slot].leaf_wr_data_flit_cnt = entry.leaf_wr_data_flit_cnt + 1;
+          if (!entry.leaf_wr_synth_zero_line || entry.leaf_wr_data_flit_cnt == LEAF_FLITS - 1)
+            sb_d[leaf_wr_slot].leaf_wr_data_sent = 1'b1;
+        end
       end
     end
     // collect leaf write responses
@@ -366,7 +344,6 @@ module tag_lookup_engine_table_lookups_write #(
       automatic logic [SB_IDX_W-1:0] resp_idx = leaf_resp_i.id[SB_IDX_W-1:0];
       sb_d[resp_idx].leaf_wr_resp = leaf_resp_i;
       sb_d[resp_idx].leaf_wr_resp_cnt = sb_r[resp_idx].leaf_wr_resp_cnt + 1;
-      //if (sb_q[resp_idx].leaf_wr_resp_cnt == (leaf_wr_synth_zero_line[resp_idx] ? LEAF_FLITS - 1 : 0)) begin
       if (sb_q[resp_idx].leaf_wr_resp_cnt == (sb_r[resp_idx].leaf_wr_synth_zero_line ? LEAF_FLITS - 1 : 0)) begin
         sb_d[resp_idx].leaf_wr_received = 1'b1;
       end
@@ -423,7 +400,7 @@ module tag_lookup_engine_table_lookups_write #(
 
   // A leaf write must not go out while an older entry under the same root bit still has leaf
   // writes to do or to have acknowledged: it would land before (or be erased by) the older
-  // entry's flit or zero line. The leaf write loop's break enforces this today.
+  // entry's flit or zero line. The oldest-first leaf selector enforces this.
   always_ff @(posedge clk_i) begin : proc_assert_leaf_wr_order
     if (rst_ni && leaf_req_valid_o && leaf_req_ready_i) begin
       automatic logic [SB_IDX_W-1:0] idx = leaf_req_o.a_x_id[SB_IDX_W-1:0];
