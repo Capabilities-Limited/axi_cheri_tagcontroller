@@ -303,6 +303,8 @@ module hpdcache_wrapper #(
   //////////////////////////////////////////////////////////////////////////////
 
   hpdcache #(
+    .UncachedAndAmoEn        (1'b0),
+    .CmoFlushInvalAllOnly    (1'b1),
       .HPDcacheCfg          (HPDcacheCfg),
       .wbuf_timecnt_t       (wbuf_timecnt_t),
       .hpdcache_tag_t       (hpdcache_tag_t),
