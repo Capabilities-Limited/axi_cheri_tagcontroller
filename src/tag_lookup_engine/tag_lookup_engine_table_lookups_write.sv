@@ -88,7 +88,9 @@ module tag_lookup_engine_table_lookups_write #(
     logic [FLIT_CNT_W-1:0] leaf_wr_data_flit_cnt;
     logic [FLIT_CNT_W-1:0] leaf_wr_resp_cnt;
     logic leaf_wr_received;
-    logic leaf_wr_resp;
+    tag_write_resp_t leaf_wr_resp;
+    // Sticky error from the root read, root write, or any leaf write.
+    logic err;
     axi_addr_t addr;
     axi_slv_id_t og_id;
     leaf_data_req_t data;
@@ -174,6 +176,8 @@ module tag_lookup_engine_table_lookups_write #(
       sb_alloc.leaf_wr_data_flit_cnt = '0;
       sb_alloc.leaf_wr_resp_cnt = '0;
       sb_alloc.leaf_wr_received = 1'b0;
+      sb_alloc.leaf_wr_resp = '0;
+      sb_alloc.err = 1'b0;
       sb_alloc.addr = entry_addr;
       sb_alloc.og_id = req_i.a_x_id;
       sb_alloc.data = data_i;
@@ -229,6 +233,16 @@ module tag_lookup_engine_table_lookups_write #(
       sb_d[resp_idx].root_rd_received = root_rd_received[resp_idx];
 
       root_is_one[resp_idx] = root_rd_resp_i.data[bit_idx];
+      // On an error (e.g. an uncorrectable ECC error in the root cache), whether the leaf exists
+      // is unknown: never leave a stale tag set. A write that clears tags assumes that the leaf
+      // exists and clears them in the leaf (if the leaf does not exist, its line is zeroed when
+      // the leaf is created). A write that sets a tag assumes that the leaf does not exist and
+      // writes a zeroed leaf line (which may only clear tags of the other capabilities of the
+      // line). The error is reported in the write response.
+      if (root_rd_resp_i.resp != axi_pkg::RESP_OKAY) begin
+        root_is_one[resp_idx] = !sb_r[resp_idx].write_is_nonzero;
+        sb_d[resp_idx].err = 1'b1;
+      end
       sb_d[resp_idx].root_is_one = root_is_one[resp_idx];
       // set the flit count for leaf writes
       // detect if synthesizing a line of zeroes is necessary
@@ -285,6 +299,7 @@ module tag_lookup_engine_table_lookups_write #(
     if (root_resp_valid_i) begin
       automatic logic [SB_IDX_W-1:0] resp_idx = root_resp_i.id[SB_IDX_W-1:0];
       sb_d[resp_idx].root_wr_received = 1'b1;
+      if (root_resp_i.resp != axi_pkg::RESP_OKAY) sb_d[resp_idx].err = 1'b1;
     end
 
     // leaf writes //
@@ -365,6 +380,7 @@ module tag_lookup_engine_table_lookups_write #(
     if (leaf_resp_valid_i) begin
       automatic logic [SB_IDX_W-1:0] resp_idx = leaf_resp_i.id[SB_IDX_W-1:0];
       sb_d[resp_idx].leaf_wr_resp = leaf_resp_i;
+      if (leaf_resp_i.resp != axi_pkg::RESP_OKAY) sb_d[resp_idx].err = 1'b1;
       sb_d[resp_idx].leaf_wr_resp_cnt = sb_r[resp_idx].leaf_wr_resp_cnt + 1;
       //if (sb_q[resp_idx].leaf_wr_resp_cnt == (leaf_wr_synth_zero_line[resp_idx] ? LEAF_FLITS - 1 : 0)) begin
       if (sb_q[resp_idx].leaf_wr_resp_cnt == (sb_r[resp_idx].leaf_wr_synth_zero_line ? LEAF_FLITS - 1 : 0)) begin
@@ -391,6 +407,7 @@ module tag_lookup_engine_table_lookups_write #(
         resp_valid_o = curr_sb.last_of_req; // only last response triggers overall response
         resp_o = curr_sb.leaf_wr_resp;
         resp_o.id = curr_sb.og_id;
+        if (curr_sb.err && resp_o.resp == axi_pkg::RESP_OKAY) resp_o.resp = axi_pkg::RESP_SLVERR;
         if (err_resp_q != axi_pkg::RESP_OKAY) resp_o.resp = err_resp_q;
 
         if (resp_ready_i || !curr_sb.last_of_req) begin
