@@ -174,6 +174,7 @@ module tag_lookup_engine_table_lookups_write #(
       sb_alloc.leaf_wr_data_flit_cnt = '0;
       sb_alloc.leaf_wr_resp_cnt = '0;
       sb_alloc.leaf_wr_received = 1'b0;
+      sb_alloc.leaf_wr_resp = '0;
       sb_alloc.addr = entry_addr;
       sb_alloc.og_id = req_i.a_x_id;
       sb_alloc.data = data_i;
