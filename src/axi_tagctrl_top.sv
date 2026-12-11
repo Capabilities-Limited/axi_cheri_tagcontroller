@@ -71,6 +71,13 @@ module axi_tagctrl_top #(
     /// AXI4+ATOP response type on the master port.
     /// Expected format can be defined using `AXI_TYPEDEF_RESP_T.
     parameter type mst_resp_t = logic,
+    /// Data width of the configuration slave port (the configuration registers only support 64).
+    parameter int unsigned cfg_data_width = 32'd64,
+    /// AXI4 request type on the configuration slave port: the same as on the tagged slave port by
+    /// default, which then requires axi_data_width == cfg_data_width.
+    parameter type cfg_req_t = slv_req_t,
+    /// AXI4 response type on the configuration slave port.
+    parameter type cfg_resp_t = slv_resp_t,
     /// Dependent parameter, do **not** overwrite!
     /// Address type of the AXI4+ATOP ports.
     /// The address fields of the rule type have to be the same.
@@ -83,9 +90,9 @@ module axi_tagctrl_top #(
     /// Test mode activate, active high.
     input logic test_i,
     /// AXI4 slave port conf. request
-    input slv_req_t config_sub_req_i,
+    input cfg_req_t config_sub_req_i,
     /// AXI4 slave port conf. response
-    output slv_resp_t config_sub_resp_o,
+    output cfg_resp_t config_sub_resp_o,
     /// AXI4+ATOP slave port request, CPU side
     input slv_req_t tagged_sub_req_i,
     /// AXI4+ATOP slave port response, CPU side
@@ -117,6 +124,12 @@ module axi_tagctrl_top #(
   `AXI_TYPEDEF_AR_CHAN_T(mst_ar_chan_t, axi_addr_t, axi_mst_id_t, axi_user_t)
   `AXI_TYPEDEF_R_CHAN_T(slv_r_chan_t, axi_data_t, axi_slv_id_t, axi_user_t)
   `AXI_TYPEDEF_R_CHAN_T(mst_r_chan_t, axi_data_t, axi_mst_id_t, axi_user_t)
+
+  // Channels of the configuration port
+  typedef logic [cfg_data_width-1:0] cfg_data_t;
+  typedef logic [(cfg_data_width/8)-1:0] cfg_strb_t;
+  `AXI_TYPEDEF_W_CHAN_T(cfg_w_chan_t, cfg_data_t, cfg_strb_t, axi_user_t)
+  `AXI_TYPEDEF_R_CHAN_T(cfg_r_chan_t, cfg_data_t, axi_slv_id_t, axi_user_t)
 
   localparam int unsigned TypicalDataLineBytes = 64; // likely size of data lines.
   localparam int unsigned TypicalDataLineBeats = TypicalDataLineBytes / (axi_data_width / 8);
@@ -218,12 +231,12 @@ module axi_tagctrl_top #(
     .TAGGED_CHUNK_SIZE(tagged_chunk_size),
     .COVERED_ALIGN(covered_align),
     .TAG_STORE_ALIGN(tag_store_align),
-    .slv_req_t(slv_req_t),
-    .slv_resp_t(slv_resp_t),
+    .slv_req_t(cfg_req_t),
+    .slv_resp_t(cfg_resp_t),
     .ar_chan_t (slv_ar_chan_t),
-    .r_chan_t (slv_r_chan_t),
+    .r_chan_t (cfg_r_chan_t),
     .aw_chan_t (slv_aw_chan_t),
-    .w_chan_t (w_chan_t),
+    .w_chan_t (cfg_w_chan_t),
     .b_chan_t (slv_b_chan_t),
     .axi_addr_t(axi_addr_t),
     .init_covered_base(init_covered_base),
