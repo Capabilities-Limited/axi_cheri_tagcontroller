@@ -1,0 +1,165 @@
+From 973013577f914dfeb9b5f5cacb68cef681237bff Mon Sep 17 00:00:00 2001
+From: Jonathan Woodruff <jonathan.woodruff@capabilitieslimited.co.uk>
+Date: Sat, 12 Dec 2026 09:51:59 +0000
+Subject: [PATCH] axi_burst_splitter_gran: Port to axi v0.31 and common_cells
+ v1
+
+---
+ axi_burst_splitter_gran.sv | 65 ++++++++++++++++++++++----------------
+ 1 file changed, 38 insertions(+), 27 deletions(-)
+
+diff --git a/axi_burst_splitter_gran.sv b/axi_burst_splitter_gran.sv
+index 30dced0c..8480c555 100644
+--- a/axi_burst_splitter_gran.sv
++++ b/axi_burst_splitter_gran.sv
+@@ -74,8 +74,8 @@ module axi_burst_splitter_gran #(
+     .b_chan_t  ( axi_b_chan_t  ),
+     .ar_chan_t ( axi_ar_chan_t ),
+     .r_chan_t  ( axi_r_chan_t  ),
+-    .axi_req_t ( axi_req_t     ),
+-    .axi_resp_t( axi_resp_t    )
++    .req_t     ( axi_req_t     ),
++    .resp_t    ( axi_resp_t    )
+   ) i_axi_multicut (
+     .clk_i,
+     .rst_ni,
+@@ -87,16 +87,28 @@ module axi_burst_splitter_gran #(
+ 
+   logic sel_aw_unsupported, sel_ar_unsupported;
+   localparam int unsigned MaxTxns = (MaxReadTxns > MaxWriteTxns) ? MaxReadTxns : MaxWriteTxns;
+-  axi_demux_simple #(
+-    .AxiIdWidth   ( IdWidth     ),
+-    .axi_req_t    ( axi_req_t   ),
+-    .axi_resp_t   ( axi_resp_t  ),
+-    .NoMstPorts   ( 2           ),
+-    .MaxTrans     ( MaxTxns     ),
+-    .AxiLookBits  ( AxiLookBits )
++  // axi v0.31 has no `axi_demux_simple`: use `axi_demux` without spill registers instead.
++  axi_demux #(
++    .AxiIdWidth   ( IdWidth       ),
++    .aw_chan_t    ( axi_aw_chan_t ),
++    .w_chan_t     ( axi_w_chan_t  ),
++    .b_chan_t     ( axi_b_chan_t  ),
++    .ar_chan_t    ( axi_ar_chan_t ),
++    .r_chan_t     ( axi_r_chan_t  ),
++    .req_t        ( axi_req_t     ),
++    .resp_t       ( axi_resp_t    ),
++    .NoMstPorts   ( 2             ),
++    .MaxTrans     ( MaxTxns       ),
++    .AxiLookBits  ( AxiLookBits   ),
++    .SpillAw      ( 1'b0          ),
++    .SpillW       ( 1'b0          ),
++    .SpillB       ( 1'b0          ),
++    .SpillAr      ( 1'b0          ),
++    .SpillR       ( 1'b0          )
+   ) i_demux_supported_vs_unsupported (
+     .clk_i,
+     .rst_ni,
++    .test_i           ( 1'b0                          ),
+     .slv_req_i        ( slv_req ),
+     .slv_aw_select_i  ( sel_aw_unsupported            ),
+     .slv_ar_select_i  ( sel_ar_unsupported            ),
+@@ -145,14 +157,15 @@ module axi_burst_splitter_gran #(
+   // Respond to unsupported transactions with slave errors.
+   axi_err_slv #(
+     .AxiIdWidth ( IdWidth               ),
+-    .axi_req_t  ( axi_req_t             ),
+-    .axi_resp_t ( axi_resp_t            ),
++    .req_t      ( axi_req_t             ),
++    .resp_t     ( axi_resp_t            ),
+     .Resp       ( axi_pkg::RESP_SLVERR  ),
+     .ATOPs      ( 1'b0                  ),  // The burst splitter does not support ATOPs.
+     .MaxTrans   ( 1                     )   // Splitting bursts implies a low-performance bus.
+   ) i_err_slv (
+     .clk_i,
+     .rst_ni,
++    .test_i     ( 1'b0              ),
+     .slv_req_i  ( unsupported_req   ),
+     .slv_resp_o ( unsupported_resp  )
+   );
+@@ -463,7 +476,7 @@ module axi_burst_splitter_gran_ax_chan #(
+ );
+ 
+   typedef logic[IdWidth-1:0]           cnt_id_t;
+-  typedef logic[axi_pkg::LenWidth:0] num_beats_t;
++  typedef logic[$bits(axi_pkg::len_t):0] num_beats_t;
+ 
+   chan_t      ax_d, ax_q;
+   // keep the number of remaining beats. != len
+@@ -595,7 +608,7 @@ module axi_burst_splitter_gran_counters #(
+   parameter bit          CutPath =  1'b0,
+   parameter bit          FullBW  =  1'b0,
+   parameter type         id_t    = logic [IdWidth-1:0],
+-  parameter type         cnt_t   = logic [axi_pkg::LenWidth:0]
++  parameter type         cnt_t   = logic [$bits(axi_pkg::len_t):0]
+ ) (
+   input  logic          clk_i,
+   input  logic          rst_ni,
+@@ -629,13 +642,12 @@ module axi_burst_splitter_gran_counters #(
+   assign alloc_pld_in.len = alloc_len_i;
+ 
+   if (CutPath) begin : gen_spill
+-    cc_spill_register #(
+-      .data_t ( alloc_pld_t ),
++    spill_register #(
++      .T      ( alloc_pld_t ),
+       .Bypass ( 1'b0        )
+     ) i_spill_register_alloc (
+       .clk_i,
+       .rst_ni,
+-      .clr_i   ( 1'b0          ),
+       .valid_i ( alloc_req_i   ),
+       .ready_o ( alloc_gnt_o   ),
+       .data_i  ( alloc_pld_in  ),
+@@ -656,12 +668,12 @@ module axi_burst_splitter_gran_counters #(
+   cnt_t [MaxTxns-1:0]  cnt_oup;
+   cnt_idx_t            cnt_free_idx, cnt_r_idx;
+   for (genvar i = 0; i < MaxTxns; i++) begin : gen_cnt
+-    cc_delta_counter #(
+-      .Width ( $bits(cnt_t) )
++    delta_counter #(
++      .WIDTH ( $bits(cnt_t) )
+     ) i_cnt (
+       .clk_i,
+       .rst_ni,
+-      .clr_i      ( cnt_clr[i]   ),
++      .clear_i    ( cnt_clr[i]   ),
+       .en_i       ( cnt_dec[i]   ),
+       .load_i     ( cnt_set[i]   ),
+       .down_i     ( 1'b1         ),
+@@ -674,9 +686,9 @@ module axi_burst_splitter_gran_counters #(
+   end
+   assign cnt_inp = {1'b0, alloc_pld_out.len} + 1;
+ 
+-  cc_lzc #(
+-    .Width ( MaxTxns ),
+-    .Mode  ( cc_pkg::LZC_TRAILING_ZERO_CNT )
++  lzc #(
++    .WIDTH ( MaxTxns ),
++    .MODE  ( 1'b0    )  // count trailing zeros
+   ) i_lzc (
+     .in_i    ( cnt_free     ),
+     .cnt_o   ( cnt_free_idx ),
+@@ -685,15 +697,14 @@ module axi_burst_splitter_gran_counters #(
+ 
+   logic idq_inp_req, idq_inp_gnt,
+         idq_oup_gnt, idq_oup_valid, idq_oup_pop;
+-  cc_id_queue #(
+-    .IdWidth  ( $bits(id_t) ),
+-    .Capacity ( MaxTxns     ),
+-    .FullBw   ( FullBW      ),
++  id_queue #(
++    .ID_WIDTH ( $bits(id_t) ),
++    .CAPACITY ( MaxTxns     ),
++    .FULL_BW  ( FullBW      ),
+     .data_t   ( cnt_idx_t   )
+   ) i_idq (
+     .clk_i,
+     .rst_ni,
+-    .clr_i            ( 1'b0             ),
+     .inp_id_i         ( alloc_pld_out.id ),
+     .inp_data_i       ( cnt_free_idx  ),
+     .inp_req_i        ( idq_inp_req   ),
+-- 
+2.39.5 (Apple Git-154)
+
