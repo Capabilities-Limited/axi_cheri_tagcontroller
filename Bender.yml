@@ -10,11 +10,23 @@ package:
 dependencies:
   hpdcache: { git: "https://github.com/Capabilities-Limited/cv-hpdcache.git", rev: "cva6-zcheri-support", pass_targets: [hpdcache_axi] }
   axi: { git: "https://github.com/pulp-platform/axi.git", rev: "697f13ff67153a5243e347f2d1992a125018b6c2" }
-  axi_capltd: { git: "https://github.com/Capabilities-Limited/pulp_axi.git", rev: "5a8d7c2df62a34af33625ed69730663e756bfa17" }
   common_cells: { git: "https://github.com/pulp-platform/common_cells.git", version: "1.40.0" }
   common_verification: { git: "https://github.com/pulp-platform/common_verification.git", version: "0.2.0" }
   register_interface: { git: "https://github.com/pulp-platform/register_interface.git", version: "0.3.6" }
   tech_cells_generic: { git: "https://github.com/pulp-platform/tech_cells_generic.git", version: "0.2.9" }
+
+# Modules from later pulp-platform/axi releases that are not in the v0.31 used above, copied into
+# vendor/pulp_axi with `bender vendor init`. The patches in vendor/patches/pulp_axi port them to
+# axi v0.31 and common_cells v1 and add Capabilities Limited extensions. The copies are committed,
+# so a checkout builds without running bender.
+vendor_package:
+  - name: pulp_axi
+    target_dir: vendor/pulp_axi
+    upstream: { git: "https://github.com/pulp-platform/axi.git", rev: "d436bd4936ba1c49cd87521df54580c5159114d3" }
+    patch_dir: vendor/patches/pulp_axi
+    mapping:
+      - { from: "src/axi_burst_splitter_gran.sv", to: "src/axi_burst_splitter_gran.sv", patch_dir: "axi_burst_splitter_gran" }
+      - { from: "src/axi_throttle.sv", to: "src/axi_throttle.sv", patch_dir: "axi_throttle" }
 
 sources:
   # Source files grouped in levels. Files in level 0 have no dependencies on files in this
@@ -24,6 +36,9 @@ sources:
   - include_dirs:
       - include
     files:
+      - src/axi/axi_hazard_filter.sv
+      - vendor/pulp_axi/src/axi_burst_splitter_gran.sv
+      - vendor/pulp_axi/src/axi_throttle.sv
       - src/axi_tagctrl_pkg.sv
       - src/axi_tagctrl_config.sv
       - src/tag_lookup_engine/tag_lookup_engine.sv

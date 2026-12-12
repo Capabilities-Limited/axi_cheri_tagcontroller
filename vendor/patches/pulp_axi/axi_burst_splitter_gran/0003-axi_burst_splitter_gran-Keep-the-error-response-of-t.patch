@@ -1,0 +1,37 @@
+From 27a8a96f461725e053e9815f4e8c3e21dc657473 Mon Sep 17 00:00:00 2001
+From: Jonathan Woodruff <jonathan.woodruff@capabilitieslimited.co.uk>
+Date: Sat, 12 Dec 2026 09:52:03 +0000
+Subject: [PATCH] axi_burst_splitter_gran: Keep the error response of the last
+ B
+
+---
+ axi_burst_splitter_gran.sv | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/axi_burst_splitter_gran.sv b/axi_burst_splitter_gran.sv
+index 8480c555..c1093997 100644
+--- a/axi_burst_splitter_gran.sv
++++ b/axi_burst_splitter_gran.sv
+@@ -267,7 +267,9 @@ module axi_burst_splitter_gran #(
+           if (w_cnt_gnt) begin
+             if (w_cnt_len < ({1'b0, len_limit_i} + 9'h001)) begin
+               act_resp.b = mst_resp_i.b;
+-              if (w_cnt_err) begin
++              // Keep this B's own error response (e.g. DECERR); an earlier fragment's error
++              // turns an OKAY into SLVERR.
++              if (w_cnt_err && !mst_resp_i.b.resp[1]) begin
+                 act_resp.b.resp = axi_pkg::RESP_SLVERR;
+               end
+               act_resp.b_valid  = 1'b1;
+@@ -287,7 +289,7 @@ module axi_burst_splitter_gran #(
+       end
+       BWait: begin
+         act_resp.b = mst_resp_i.b;
+-        if (b_err_q) begin
++        if (b_err_q && !mst_resp_i.b.resp[1]) begin
+           act_resp.b.resp = axi_pkg::RESP_SLVERR;
+         end
+         act_resp.b_valid  = 1'b1;
+-- 
+2.39.5 (Apple Git-154)
+

@@ -1,0 +1,158 @@
+From 24a1e4101e45e3a288453eb3382ea81c31e8c8e6 Mon Sep 17 00:00:00 2001
+From: Jonathan Woodruff <jonathan.woodruff@capabilitieslimited.co.uk>
+Date: Sat, 12 Dec 2026 09:51:30 +0000
+Subject: [PATCH] axi_throttle: Optionally limit the number of outstanding read
+ beats
+
+---
+ axi_throttle.sv | 100 +++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 90 insertions(+), 10 deletions(-)
+
+diff --git a/axi_throttle.sv b/axi_throttle.sv
+index 05f006b9..adecead1 100644
+--- a/axi_throttle.sv
++++ b/axi_throttle.sv
+@@ -9,6 +9,14 @@
+ /// be set as a compile-time parameter, whereas the number of outstanding transfers can be set
+ /// during runtime. This module assumes either in-order processing of the requests or
+ /// indistinguishability of the request/responses (all ARs and AWs have the same ID respectively).
++///
++/// Optionally (`MaxNumRBeatsPending > 0`), the module additionally limits the number of
++/// outstanding read data beats, i.e., the sum of `len + 1` over all in-flight read bursts. An AR
++/// is only forwarded if its R beats fit into the remaining read beat credit (`r_beat_credit_i`).
++/// The credit of each beat is returned with its R handshake. To guarantee progress, a single
++/// burst with more beats than `r_beat_credit_i` is forwarded once no R beats are outstanding.
++/// Read beat limiting does not support ATOPs with read response (`AtomicLoad`, `AtomicSwap`,
++/// `AtomicCompare`), as their R beats are not accounted for.
+ module axi_throttle #(
+     /// The maximum amount of allowable outstanding write requests
+     parameter int unsigned MaxNumAwPending = 1,
+@@ -18,6 +26,9 @@ module axi_throttle #(
+     parameter type axi_req_t = logic,
+     /// AXI4+ATOP response type
+     parameter type axi_rsp_t = logic,
++    /// The maximum amount of allowable outstanding read data beats (R beats), 0 disables
++    /// read beat limiting
++    parameter int unsigned MaxNumRBeatsPending = 0,
+     /// The width of the write credit counter (*DO NOT OVERWRITE*)
+     parameter int unsigned WCntWidth = cc_pkg::idx_width(MaxNumAwPending),
+     /// The width of the read credit counter (*DO NOT OVERWRITE*)
+@@ -25,7 +36,11 @@ module axi_throttle #(
+     /// The type of the write credit counter (*DO NOT OVERWRITE*)
+     parameter type w_credit_t = logic [WCntWidth-1:0],
+     /// The type of the read credit counter (*DO NOT OVERWRITE*)
+-    parameter type r_credit_t = logic [RCntWidth-1:0]
++    parameter type r_credit_t = logic [RCntWidth-1:0],
++    /// The width of the read beat credit (*DO NOT OVERWRITE*)
++    parameter int unsigned RBeatCntWidth = cc_pkg::cnt_width(MaxNumRBeatsPending),
++    /// The type of the read beat credit (*DO NOT OVERWRITE*)
++    parameter type r_beat_credit_t = logic [RBeatCntWidth-1:0]
+ ) (
+     /// Clock
+     input  logic clk_i,
+@@ -44,7 +59,10 @@ module axi_throttle #(
+     /// Amount of write credit (number of outstanding write transfers)
+     input  w_credit_t w_credit_i,
+     /// Amount of read credit (number of outstanding read transfers)
+-    input  r_credit_t r_credit_i
++    input  r_credit_t r_credit_i,
++    /// Amount of read beat credit (number of outstanding R beats), must be at least 1;
++    /// unused if `MaxNumRBeatsPending == 0`
++    input  r_beat_credit_t r_beat_credit_i
+ );
+ 
+     // ax throttled valids
+@@ -71,20 +89,82 @@ module axi_throttle #(
+         .credit_i    ( w_credit_i         )
+     );
+ 
++    // limit R beats -> an AR only passes if its beats fit into the remaining read beat credit
++    logic r_beats_available;
++
++    if (MaxNumRBeatsPending > 0) begin : gen_r_beat_throttle
++        // Wide enough for the beat credit and for the largest burst (256 beats).
++        localparam int unsigned BeatCntWidth =
++            cc_pkg::cnt_width(MaxNumRBeatsPending > 256 ? MaxNumRBeatsPending : 256);
++        typedef logic [BeatCntWidth-1:0] beat_cnt_t;
++
++        beat_cnt_t r_beats_pending, ar_beats, r_beats_delta;
++        logic      ar_hs, r_hs;
++
++        assign ar_beats = beat_cnt_t'(req_i.ar.len) + beat_cnt_t'(1);
++        assign ar_hs    = req_o.ar_valid & rsp_i.ar_ready;
++        assign r_hs     = rsp_i.r_valid  & req_i.r_ready;
++
++        // The AR fits into the remaining credit, or no R beats are pending (progress guarantee
++        // for bursts larger than the credit).
++        assign r_beats_available =
++            ({1'b0, r_beats_pending} + {1'b0, ar_beats} <= {1'b0, beat_cnt_t'(r_beat_credit_i)}) ||
++            (r_beats_pending == '0);
++
++        // Count up by the beats of a forwarded AR, count down by one for each R beat.
++        assign r_beats_delta = ar_hs ? (ar_beats - beat_cnt_t'(r_hs)) : beat_cnt_t'(1);
++
++        cc_delta_counter #(
++            .Width          ( BeatCntWidth )
++        ) i_r_beat_counter (
++            .clk_i,
++            .rst_ni,
++            .clr_i      ( 1'b0            ),
++            .en_i       ( ar_hs | r_hs    ),
++            .load_i     ( 1'b0            ),
++            .down_i     ( ~ar_hs          ),
++            .delta_i    ( r_beats_delta   ),
++            .d_i        ( '0              ),
++            .q_o        ( r_beats_pending ),
++            .overflow_o ( /* not used */  )
++        );
++
++// pragma translate_off
++`ifndef VERILATOR
++`ifndef XILINX_SIMULATOR
++        r_beat_credit_zero : assert property (@(posedge clk_i) disable iff (~rst_ni)
++            (req_i.ar_valid |-> r_beat_credit_i != '0))
++            else $error("The read beat credit must be at least 1.");
++        r_beat_credit_max : assert property (@(posedge clk_i) disable iff (~rst_ni)
++            (req_i.ar_valid |-> r_beat_credit_i <= MaxNumRBeatsPending))
++            else $error("The read beat credit exceeds MaxNumRBeatsPending.");
++        r_beat_underflow : assert property (@(posedge clk_i) disable iff (~rst_ni)
++            (r_hs |-> r_beats_pending != '0))
++            else $error("R beat without pending read beat (ATOPs with R response unsupported).");
++        no_atop_r_resp : assert property (@(posedge clk_i) disable iff (~rst_ni)
++            (req_i.aw_valid |-> !req_i.aw.atop[axi_pkg::ATOP_R_RESP]))
++            else $error("ATOPs with R response are not supported with read beat limiting.");
++`endif
++`endif
++// pragma translate_on
++    end else begin : gen_no_r_beat_throttle
++        assign r_beats_available = 1'b1;
++    end
++
+     // limit Ar requests -> wait for r.last
+     cc_stream_throttle #(
+         .MaxNumPending ( MaxNumArPending  )
+     ) i_stream_throttle_ar (
+         .clk_i,
+         .rst_ni,
+-        .clr_i       ( 1'b0                         ),
+-        .req_valid_i ( req_i.ar_valid               ),
+-        .req_valid_o ( throttled_ar_valid           ),
+-        .req_ready_i ( rsp_i.ar_ready               ),
+-        .req_ready_o ( throttled_ar_ready           ),
+-        .rsp_valid_i ( rsp_i.r_valid & rsp_i.r.last ),
+-        .rsp_ready_i ( req_i.r_ready                ),
+-        .credit_i    ( r_credit_i                   )
++        .clr_i       ( 1'b0                                ),
++        .req_valid_i ( req_i.ar_valid & r_beats_available  ),
++        .req_valid_o ( throttled_ar_valid                  ),
++        .req_ready_i ( rsp_i.ar_ready & r_beats_available  ),
++        .req_ready_o ( throttled_ar_ready                  ),
++        .rsp_valid_i ( rsp_i.r_valid & rsp_i.r.last        ),
++        .rsp_ready_i ( req_i.r_ready                       ),
++        .credit_i    ( r_credit_i                          )
+     );
+ 
+     // connect the throttled request bus (its a through connection - except for the ax valids)
+-- 
+2.39.5 (Apple Git-154)
+
