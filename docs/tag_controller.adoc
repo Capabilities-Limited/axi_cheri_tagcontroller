@@ -133,6 +133,11 @@ ignored (writes). In the special case where zero covered memory is requested
 All requests on the {tag_sub} port that entirely fall inside of the covered
 region will be forwarded to the {utag_mgr} port with tags tracked.
 
+Requests of AXI burst type INCR, FIXED and WRAP are supported.
+
+A write beat with no strobe stores never changes a tag, whatever its wuser, for
+all burst types.
+
 [NOTE, subs="normal"]
 ====
 ==== Flushing
