@@ -92,6 +92,17 @@ package axi_tagctrl_pkg;
     tagctrl_cfg_events_t config_events;
   } tagctrl_events_t;
 
+  function automatic axi_pkg::largest_addr_t next_beat_addr(
+      axi_pkg::largest_addr_t addr, axi_pkg::size_t size, axi_pkg::burst_t burst,
+      axi_pkg::largest_addr_t wrap_mask);
+    automatic axi_pkg::largest_addr_t nxt = addr;
+    if (burst != axi_pkg::BURST_FIXED) begin
+      nxt = axi_pkg::aligned_addr(addr + axi_pkg::num_bytes(size), size);
+      if (burst == axi_pkg::BURST_WRAP) nxt = (addr & ~wrap_mask) | (nxt & wrap_mask);
+    end
+    return nxt;
+  endfunction
+
   function automatic logic [63:0] get_perf_event(tagctrl_events_t events, logic[7:0] select);
     automatic tagctrl_cfg_events_t cfg_evts = events.config_events;
     automatic tag_lookup_engine_table_lookups_read_events_t read_evts = events.lookup_engine_events.lookup_events.read_events;

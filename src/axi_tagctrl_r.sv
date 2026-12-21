@@ -149,16 +149,9 @@ module axi_tagctrl_r #(
             tagctrl_desc_d.a_x_len = tagctrl_desc_q.a_x_len - 1;
           end
           // update the address
-          if (tagctrl_desc_q.a_x_burst != axi_pkg::BURST_FIXED) begin
-            tagctrl_desc_d.a_x_addr = axi_pkg::aligned_addr(
-              tagctrl_desc_q.a_x_addr + axi_pkg::num_bytes(tagctrl_desc_q.a_x_size),
-              tagctrl_desc_q.a_x_size
-            );
-            if (wrap_burst) begin
-              tagctrl_desc_d.a_x_addr = (tagctrl_desc_q.a_x_addr & ~wrap_mask) |
-                                        (tagctrl_desc_d.a_x_addr & wrap_mask);
-            end
-          end
+          tagctrl_desc_d.a_x_addr = axi_addr_t'(axi_tagctrl_pkg::next_beat_addr(
+              tagctrl_desc_q.a_x_addr, tagctrl_desc_q.a_x_size, tagctrl_desc_q.a_x_burst,
+              wrap_mask));
           load_desc = r_chan_slv_ready_i;
           r_chan_slv_o = tagctrl_desc_q.illegal_req ? '0 : mem_fifo_data;
           data_err = r_chan_slv_o.resp == axi_pkg::RESP_DECERR || r_chan_slv_o.resp == axi_pkg::RESP_SLVERR;
