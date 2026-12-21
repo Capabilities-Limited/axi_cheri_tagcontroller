@@ -215,7 +215,7 @@ module axi_tagctrl_w #(
               tagc_w_data_d[tag_bit_ind] = w_chan_slv_i.user[0];
               tagc_w_bit_en_d[tag_bit_ind] = 1'b1;
             end
-          end else begin
+          end else if (|w_chan_slv_i.strb) begin // tag access only with non-empty strobe
             tagc_w_data_d = tagc_w_data_q | (w_chan_slv_i.user << tag_bit_ind);
             tagc_w_bit_en_d = tagc_w_bit_en_q | (1 << tag_bit_ind);
           end
