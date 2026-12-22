@@ -307,6 +307,8 @@ module hpdcache_wrapper #(
   assign events_o.ecc_unc_err = dir_unc_err | dat_unc_err;
 
   hpdcache #(
+      .UncachedAndAmoEn     (1'b0),
+      .CmoFlushInvalAllOnly (1'b1),
       .HPDcacheCfg          (HPDcacheCfg),
       .wbuf_timecnt_t       (wbuf_timecnt_t),
       .hpdcache_tag_t       (hpdcache_tag_t),
