@@ -36,6 +36,7 @@ sources:
   - include_dirs:
       - include
     files:
+      - src/axi/axi_id_queue.sv
       - src/axi/axi_hazard_filter.sv
       - vendor/pulp_axi/src/axi_burst_splitter_gran.sv
       - vendor/pulp_axi/src/axi_throttle.sv

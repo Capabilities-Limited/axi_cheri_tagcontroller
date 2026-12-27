@@ -1,0 +1,248 @@
+From: Alexandre Joannou <alexandre@capabilitieslimited.co.uk>
+Date: Sun, 27 Dec 2026 13:27:59 +0000
+Subject: [PATCH] axi_burst_splitter_gran: Give each direction of the paired splitter its own fragment generator
+
+---
+diff --git a/axi_burst_splitter_gran.sv b/axi_burst_splitter_gran.sv
+index 65fa505..daf1d86 100644
+--- a/axi_burst_splitter_gran.sv
++++ b/axi_burst_splitter_gran.sv
+@@ -65,9 +65,9 @@ module axi_burst_splitter_gran #(
+   output axi_req_t  mst_req_o,
+   input  axi_resp_t mst_resp_i
+ );
+-  // The paired implementation has one completion slot in each direction
+-  // and shares the address generator. Keep the general implementation for
+-  // other slot counts and for full-bandwidth allocation.
++  // The paired implementation has one completion slot in each direction.
++  // Keep the general implementation for other slot counts and for
++  // full-bandwidth allocation.
+   if (MaxSplitReadTxns == 1 && MaxSplitWriteTxns == 1 && !FullBW) begin : gen_paired
+     axi_burst_splitter_gran_paired #(
+       .MaxReadTxns        (MaxReadTxns),
+@@ -949,7 +949,7 @@ module axi_burst_splitter_gran_counters #(
+ 
+ endmodule
+ 
+-// One completion slot per direction with a shared fragment generator.
++// One completion slot and one fragment generator per direction.
+ module axi_burst_splitter_gran_paired #(
+   /// Maximum number of AXI read bursts outstanding at the same time
+   parameter int unsigned MaxReadTxns   = 32'd0,
+@@ -1011,8 +1011,6 @@ module axi_burst_splitter_gran_paired #(
+   typedef logic [IdWidth-1:0] id_t;
+   typedef logic [8:0] beats_t;
+   typedef logic [$clog2(MaxWriteTxns+1)-1:0] credits_t;
+-  localparam int AxWidth = $bits(axi_aw_chan_t) > $bits(axi_ar_chan_t) ?
+-                           $bits(axi_aw_chan_t) : $bits(axi_ar_chan_t);
+ 
+   function automatic logic supported(axi_pkg::atop_t atop, axi_pkg::burst_t burst,
+                                      axi_pkg::cache_t cache, axi_pkg::len_t len);
+@@ -1037,48 +1035,38 @@ module axi_burst_splitter_gran_paired #(
+     .push_i(accept_aw), .response_id_i(slv_resp.b.id), .pop_i(pop_b)
+   );
+ 
+-  logic rd_busy_q, wr_busy_q, split_write_q, issuing;
++  logic rd_busy_q, wr_busy_q, issuing_ar, issuing_aw;
+   id_t rd_id_q, wr_id_q;
+-  logic [AxWidth-1:0] ax_q;
+-  logic [AddrWidth-1:0] addr_q;
+-  logic [AddrWidth-1:0] next_addr;
+-  axi_pkg::size_t size_q;
+-  axi_pkg::burst_t burst_q;
+-  beats_t issue_left_q, rd_left_q, wr_left_q, write_left_q, fragment;
++  // Each direction issues its own fragments. A split write waits for its W data, which may
++  // come from a read, so it must not hold up a split read.
++  axi_ar_chan_t ar_q;
++  axi_aw_chan_t aw_q;
++  beats_t ar_issue_left_q, aw_issue_left_q, rd_left_q, wr_left_q, write_left_q;
+   logic aw_sent_q, w_sent_q, error_seen_q;
+-  logic issue_fragment, split_aw_hs, split_w_hs, split_w_last, split_b_hs, split_r_hs;
+-  logic read_candidate, write_candidate, last_split_write_q;
++  logic issue_ar_fragment, issue_aw_fragment;
++  logic split_aw_hs, split_w_hs, split_w_last, split_b_hs, split_r_hs;
+   logic start_ar, start_aw, split_response_r, split_response_b, final_r, final_b;
+   axi_ar_chan_t fragment_ar;
+   axi_aw_chan_t fragment_aw;
+ 
+-  assign issuing = issue_left_q != '0;
+-  assign fragment = issue_left_q > limit ? limit : issue_left_q;
++  assign issuing_ar = ar_issue_left_q != '0;
++  assign issuing_aw = aw_issue_left_q != '0;
+   // INCR fragments of a legal request remain on the original 4 KiB page.
+   localparam int PageBits = AddrWidth < 12 ? AddrWidth : 12;
+-  always_comb begin
+-    next_addr = addr_q;
+-    if (burst_q == axi_pkg::BURST_INCR)
++  function automatic logic [AddrWidth-1:0] next_addr(logic [AddrWidth-1:0] addr,
++      axi_pkg::size_t size, axi_pkg::burst_t burst, beats_t beats);
++    next_addr = addr;
++    if (burst == axi_pkg::BURST_INCR)
+       next_addr[PageBits-1:0] =
+-          PageBits'(axi_pkg::aligned_addr(axi_pkg::largest_addr_t'(addr_q[PageBits-1:0]), size_q))
+-          + ((PageBits'(limit)) << size_q);
+-  end
+-  assign fragment_ar = make_ar();
+-  function automatic axi_ar_chan_t make_ar();
+-    axi_ar_chan_t a;
+-    a = axi_ar_chan_t'(ax_q);
+-    a.addr = addr_q;
+-    a.len = axi_pkg::len_t'(fragment - 1'b1);
+-    return a;
+-  endfunction
+-  assign fragment_aw = make_aw();
+-  function automatic axi_aw_chan_t make_aw();
+-    axi_aw_chan_t a;
+-    a = axi_aw_chan_t'(ax_q);
+-    a.addr = addr_q;
+-    a.len = axi_pkg::len_t'(fragment - 1'b1);
+-    return a;
++          PageBits'(axi_pkg::aligned_addr(axi_pkg::largest_addr_t'(addr[PageBits-1:0]), size))
++          + ((PageBits'(beats)) << size);
+   endfunction
++  always_comb begin
++    fragment_ar = ar_q;
++    fragment_ar.len = axi_pkg::len_t'((ar_issue_left_q > limit ? limit : ar_issue_left_q) - 1'b1);
++    fragment_aw = aw_q;
++    fragment_aw.len = axi_pkg::len_t'((aw_issue_left_q > limit ? limit : aw_issue_left_q) - 1'b1);
++  end
+ 
+   logic error_read_q, error_write_q, error_w_done_q;
+   id_t error_r_id_q, error_b_id_q;
+@@ -1099,18 +1087,16 @@ module axi_burst_splitter_gran_paired #(
+   assign aw_blocked = (wr_busy_q && wr_id_q == slv_req.aw.id) ||
+                       (error_write_q && error_b_id_q == slv_req.aw.id);
+ 
+-  assign read_candidate = slv_req.ar_valid && want_split_ar && !reject_ar && !ar_id_busy &&
+-                    !ar_blocked && ar_room && !rd_busy_q && !issuing;
+-  assign write_candidate = slv_req.aw_valid && want_split_aw && !reject_aw && !aw_id_busy &&
+-                    !aw_blocked && aw_room && !wr_busy_q && !issuing && write_credits_q == '0 &&
++  assign start_ar = slv_req.ar_valid && want_split_ar && !reject_ar && !ar_id_busy &&
++                    !ar_blocked && ar_room && !rd_busy_q && !issuing_ar;
++  assign start_aw = slv_req.aw_valid && want_split_aw && !reject_aw && !aw_id_busy &&
++                    !aw_blocked && aw_room && !wr_busy_q && !issuing_aw && write_credits_q == '0 &&
+                     !(error_write_q && !error_w_done_q);
+-  assign start_ar = read_candidate && (!write_candidate || last_split_write_q);
+-  assign start_aw = write_candidate && (!read_candidate || !last_split_write_q);
+   assign take_error_ar = slv_req.ar_valid && reject_ar && !ar_id_busy &&
+                          !ar_blocked && ar_room && !error_read_q;
+   assign take_error_aw = slv_req.aw_valid && reject_aw && !aw_id_busy &&
+                          !aw_blocked && aw_room && !error_write_q && write_credits_q == '0 &&
+-                         !(issuing && split_write_q);
++                         !issuing_aw;
+ 
+   assign split_response_r = rd_busy_q && mst_resp_i.r.id == rd_id_q;
+   assign split_response_b = wr_busy_q && mst_resp_i.b.id == wr_id_q;
+@@ -1128,18 +1114,18 @@ module axi_burst_splitter_gran_paired #(
+   assign error_r_hs = select_error_r && slv_req.r_ready;
+   assign error_b_hs = select_error_b && slv_req.b_ready;
+ 
+-  assign split_aw_hs = issuing && split_write_q && !aw_sent_q &&
++  assign split_aw_hs = issuing_aw && !aw_sent_q &&
+                        mst_req_o.aw_valid && mst_resp_i.aw_ready;
+-  assign split_w_hs = issuing && split_write_q && !w_sent_q &&
++  assign split_w_hs = issuing_aw && !w_sent_q &&
+                       mst_req_o.w_valid && mst_resp_i.w_ready;
+   assign split_w_last = split_w_hs && write_left_q == 1;
+-  assign issue_fragment = issuing &&
+-      (split_write_q ? (aw_sent_q || split_aw_hs) && (w_sent_q || split_w_last) :
+-                       mst_req_o.ar_valid && mst_resp_i.ar_ready);
++  assign issue_ar_fragment = issuing_ar && mst_resp_i.ar_ready;
++  assign issue_aw_fragment = issuing_aw && (aw_sent_q || split_aw_hs) &&
++                             (w_sent_q || split_w_last);
+ 
+   assign normal_aw_offer = slv_req.aw_valid && !reject_aw && !want_split_aw &&
+                            !aw_blocked && aw_room &&
+-                           !(issuing && split_write_q) &&
++                           !issuing_aw &&
+                            !(error_write_q && !error_w_done_q);
+   assign reserve_w = normal_aw_offer && mst_req_o.aw_valid && !aw_offered_q;
+   assign push_aw = normal_aw_offer && slv_resp.aw_ready;
+@@ -1158,7 +1144,7 @@ module axi_burst_splitter_gran_paired #(
+     mst_req_o.w = slv_req.w;
+ 
+     // Only one source drives each downstream address channel at any time.
+-    if (issuing && !split_write_q) begin
++    if (issuing_ar) begin
+       mst_req_o.ar = fragment_ar;
+       mst_req_o.ar_valid = 1'b1;
+     end else if (!reject_ar && !want_split_ar && !ar_blocked && ar_room) begin
+@@ -1167,7 +1153,7 @@ module axi_burst_splitter_gran_paired #(
+     end
+     slv_resp.ar_ready |= start_ar || take_error_ar;
+ 
+-    if (issuing && split_write_q) begin
++    if (issuing_aw) begin
+       mst_req_o.aw = fragment_aw;
+       mst_req_o.aw_valid = !aw_sent_q;
+       mst_req_o.w_valid = slv_req.w_valid && !w_sent_q;
+@@ -1216,15 +1202,12 @@ module axi_burst_splitter_gran_paired #(
+     if (!rst_ni) begin
+       rd_busy_q <= 0;
+       wr_busy_q <= 0;
+-      last_split_write_q <= 0;
+-      split_write_q <= 0;
+       rd_id_q <= '0;
+       wr_id_q <= '0;
+-      ax_q <= '0;
+-      addr_q <= '0;
+-      size_q <= '0;
+-      burst_q <= '0;
+-      issue_left_q <= '0;
++      ar_q <= '0;
++      aw_q <= '0;
++      ar_issue_left_q <= '0;
++      aw_issue_left_q <= '0;
+       rd_left_q <= '0;
+       wr_left_q <= '0;
+       write_left_q <= '0;
+@@ -1244,29 +1227,29 @@ module axi_burst_splitter_gran_paired #(
+       r_error_sel_q <= 0;
+       b_error_sel_q <= 0;
+     end else begin
+-      if (start_ar || start_aw) begin
+-        last_split_write_q <= start_aw;
+-        split_write_q <= start_aw;
+-        ax_q <= start_aw ? AxWidth'(slv_req.aw) : AxWidth'(slv_req.ar);
+-        addr_q <= start_aw ? slv_req.aw.addr : slv_req.ar.addr;
+-        size_q <= start_aw ? slv_req.aw.size : slv_req.ar.size;
+-        burst_q <= start_aw ? slv_req.aw.burst : slv_req.ar.burst;
+-        issue_left_q <= beats_t'(start_aw ? slv_req.aw.len : slv_req.ar.len) + 1'b1;
++      if (start_ar) begin
++        ar_q <= slv_req.ar;
++        ar_issue_left_q <= beats_t'(slv_req.ar.len) + 1'b1;
++      end else if (issue_ar_fragment) begin
++        ar_q.addr <= next_addr(ar_q.addr, ar_q.size, ar_q.burst, limit);
++        ar_issue_left_q <= ar_issue_left_q > limit ? ar_issue_left_q - limit : '0;
++      end
++      if (start_aw) begin
++        aw_q <= slv_req.aw;
++        aw_issue_left_q <= beats_t'(slv_req.aw.len) + 1'b1;
+         write_left_q <= limit;
+         aw_sent_q <= 0;
+         w_sent_q <= 0;
+-      end else if (issuing) begin
+-        if (issue_fragment) begin
+-          issue_left_q <= issue_left_q > limit ? issue_left_q - limit : '0;
+-          addr_q <= next_addr;
+-          write_left_q <= issue_left_q > (limit << 1) ? limit : issue_left_q - limit;
+-          aw_sent_q <= 0;
+-          w_sent_q <= 0;
+-        end else begin
+-          if (split_aw_hs) aw_sent_q <= 1;
+-          if (split_w_hs) write_left_q <= write_left_q - 1'b1;
+-          if (split_w_last) w_sent_q <= 1;
+-        end
++      end else if (issue_aw_fragment) begin
++        aw_q.addr <= next_addr(aw_q.addr, aw_q.size, aw_q.burst, limit);
++        aw_issue_left_q <= aw_issue_left_q > limit ? aw_issue_left_q - limit : '0;
++        write_left_q <= aw_issue_left_q > (limit << 1) ? limit : aw_issue_left_q - limit;
++        aw_sent_q <= 0;
++        w_sent_q <= 0;
++      end else begin
++        if (split_aw_hs) aw_sent_q <= 1;
++        if (split_w_hs) write_left_q <= write_left_q - 1'b1;
++        if (split_w_last) w_sent_q <= 1;
+       end
+ 
+       if (start_ar) begin
