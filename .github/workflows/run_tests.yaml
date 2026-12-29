@@ -14,5 +14,5 @@ jobs:
       with:
         github_access_token: ${{ secrets.GITHUB_TOKEN }}
     - run: nix develop --command bash -c "make clean"
-    - run: nix develop --command bash -c "make verilate COVERAGE=1"
+    - run: nix develop --command bash -c "make verilate"
     - run: nix develop --command bash -c "make runtests"
